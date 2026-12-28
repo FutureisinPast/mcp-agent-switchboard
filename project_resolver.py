@@ -7,6 +7,7 @@ can inject a compact pointer into model context.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -15,6 +16,8 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+
+from project_atlas_registry import load_registry as load_raw_registry, registry_path
 
 
 @dataclass
@@ -30,6 +33,7 @@ class Entry:
     exclude: list[str] = field(default_factory=list)
     legacy_names: list[str] = field(default_factory=list)
     start_here: str | None = None
+    atlas: dict[str, Any] | None = None
 
 
 
@@ -40,8 +44,8 @@ class Resolution:
     ambiguous: list[str] = field(default_factory=list)
 
 
-# File cache: path -> (mtime_ns, size, dict[str, Entry])
-_CACHE: dict[Path, tuple[int, int, dict[str, Entry]]] = {}
+# File cache: path -> ((mtime_ns, size, inode), dict[str, Entry])
+_CACHE: dict[Path, tuple[tuple[int, int, int], dict[str, Entry]]] = {}
 
 CUE_PRIORITIES = {
     "id": 1,
@@ -57,38 +61,21 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
-def registry_path() -> Path:
-    """Determine the projects.json path from environment or default home."""
-    override = os.environ.get("AGENT_BROKER_CODE_GRAPH_PROJECTS")
-    if override:
-        return Path(override).expanduser()
-    home = os.environ.get("AGENT_BROKER_HOME")
-    if home:
-        base = Path(home).expanduser()
-    else:
-        base = Path.home() / ".agent-broker"
-    return base / "code-graph" / "projects.json"
-
-
 def load_registry(path: Path | str | None = None) -> dict[str, Entry]:
     """Load and parse projects registry file. Never raises; returns empty dict on error."""
     try:
-        resolved_path = registry_path() if path is None else Path(path).resolve()
+        resolved_path = (registry_path() if path is None else Path(path)).resolve()
         try:
             st = resolved_path.stat()
         except OSError:
             return {}
 
-        cache_key = (st.st_mtime_ns, st.st_size)
+        cache_key = (st.st_mtime_ns, st.st_size, st.st_ino)
         cached = _CACHE.get(resolved_path)
-        if cached is not None and cached[0] == cache_key[0] and cached[1] == cache_key[1]:
-            return dict(cached[2])
+        if cached is not None and cached[0] == cache_key:
+            return dict(cached[1])
 
-        with open(resolved_path, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
-
-        if not isinstance(raw_data, dict):
-            return {}
+        raw_data = load_raw_registry(resolved_path)
 
         registry: dict[str, Entry] = {}
         for pid, val in raw_data.items():
@@ -164,19 +151,20 @@ def load_registry(path: Path | str | None = None) -> dict[str, Entry]:
                 exclude=exclude,
                 legacy_names=legacy_names,
                 start_here=start_here,
+                atlas=val.get("atlas"),
             )
             registry[pid] = entry
 
-        _CACHE[resolved_path] = (cache_key[0], cache_key[1], registry)
+        _CACHE[resolved_path] = (cache_key, registry)
         return dict(registry)
     except Exception:
         return {}
 
 
-def _match_phrase(phrase: str, text: str) -> bool:
+def _match_phrase(phrase: str, text: str, *, min_len: int = 3) -> bool:
     """Check if phrase matches text with word boundaries and case-insensitivity."""
     phrase = phrase.strip()
-    if len(phrase) < 3:
+    if len(phrase) < min_len:
         return False
     if phrase.lower() not in text.lower():
         return False
@@ -184,6 +172,230 @@ def _match_phrase(phrase: str, text: str) -> bool:
     suffix = r"\b" if re.match(r"\w", phrase[-1]) else r"(?!\S)"
     pattern = rf"{prefix}{re.escape(phrase)}{suffix}"
     return bool(re.search(pattern, text, re.IGNORECASE))
+
+
+_MAX_QUOTED_PATH_CHARS = 400
+_MAX_SEG_CHARS = 120
+_MAX_FILENAME_CHARS = 160
+_MAX_FOLDER_SEGMENTS = 40
+_SCAN_EDGE_CHARS = 12_000
+_MAX_EXTRACTED_PATHS = 200
+
+_QUOTED_PATH_RE = re.compile(
+    rf"""(["'])(?=[^"'<>|*?\r\n/\\]{{0,{_MAX_QUOTED_PATH_CHARS - 1}}}[\\/])([^"'<>|*?\r\n]{{1,{_MAX_QUOTED_PATH_CHARS}}})\1"""
+)
+_SEG_CHARS = r"""[^\s"'<>|*?\\/:()\[\]{}]"""
+_EXT_LOOKBEHIND = (
+    r"(?<!\.[A-Za-z0-9]{1})"
+    r"(?<!\.[A-Za-z0-9]{2})"
+    r"(?<!\.[A-Za-z0-9]{3})"
+    r"(?<!\.[A-Za-z0-9]{4})"
+    r"(?<!\.[A-Za-z0-9]{5})"
+)
+_SEG_PAT = (
+    rf"{_SEG_CHARS}{{1,{_MAX_SEG_CHARS}}}"
+    rf"(?:{_EXT_LOOKBEHIND} {_SEG_CHARS}{{1,{_MAX_SEG_CHARS}}}){{0,2}}"
+)
+_TAIL_CHARS = rf"""[^\s"'<>|*?\r\n/\\]{{1,{_MAX_FILENAME_CHARS}}}"""
+_UNQUOTED_PATH_RE = re.compile(
+    rf"""(?:"""
+    rf"""[A-Za-z]:[\\/](?:{_SEG_PAT}[\\/]){{0,{_MAX_FOLDER_SEGMENTS}}}(?:{_TAIL_CHARS})?"""
+    rf"""|\\\\(?=(?P<_s2>{_SEG_CHARS}{{1,{_MAX_SEG_CHARS}}}))(?P=_s2)[\\/](?:{_SEG_PAT}[\\/]){{0,{_MAX_FOLDER_SEGMENTS - 1}}}(?:{_TAIL_CHARS})?"""
+    rf"""|(?<![A-Za-z0-9_:])/(?!/)(?:{_SEG_PAT}[\\/]){{0,{_MAX_FOLDER_SEGMENTS}}}(?:{_TAIL_CHARS})?"""
+    rf"""|(?<![A-Za-z0-9_:/\\])(?=(?P<_s4>{_SEG_CHARS}{{1,{_MAX_SEG_CHARS}}}))(?P=_s4)[\\/](?:{_SEG_PAT}[\\/]){{0,{_MAX_FOLDER_SEGMENTS - 1}}}(?:{_TAIL_CHARS})?"""
+    rf""")"""
+)
+
+
+def _normalize_fn_token(s: str) -> str:
+    """Fold '-', '_', and whitespace runs into a single space for file-name comparisons."""
+    return re.sub(r"[-_\s]+", " ", s.strip()).strip()
+
+
+def _extract_chunk_paths(
+    full_text: str,
+    base_offset: int,
+    chunk: str,
+    root_norms: set[str],
+    case_fold: bool,
+) -> list[tuple[int, int, int, int, str]]:
+    """Extract sorted (start, end, folder_start, folder_end, file_name) spans for one chunk."""
+    if "/" not in chunk and "\\" not in chunk:
+        return []
+
+    raw_spans: list[tuple[int, int, int, int, str]] = []
+    occupied: list[tuple[int, int]] = []
+    occupied_starts: list[int] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        idx = bisect_right(occupied_starts, s)
+        if idx > 0 and s < occupied[idx - 1][1]:
+            return True
+        if idx < len(occupied) and e > occupied[idx][0]:
+            return True
+        return False
+
+    for m in _QUOTED_PATH_RE.finditer(chunk):
+        inner = m.group(2)
+        if "://" in inner:
+            continue
+        sep_idx = max(inner.rfind("/"), inner.rfind("\\"))
+        if sep_idx < 0:
+            continue
+        full_norm = inner.replace("\\", "/").rstrip("/")
+        if case_fold:
+            full_norm = full_norm.lower()
+        ms = base_offset + m.start()
+        me = base_offset + m.end()
+        fs = base_offset + m.start(2)
+        if full_norm in root_norms:
+            raw_spans.append((ms, me, fs, base_offset + m.end(2), ""))
+        else:
+            raw_spans.append((ms, me, fs, fs + sep_idx + 1, inner[sep_idx + 1 :]))
+        occupied.append((m.start(), m.end()))
+        occupied_starts.append(m.start())
+
+    for m in _UNQUOTED_PATH_RE.finditer(chunk):
+        s, e = m.start(), m.end()
+        if _overlaps(s, e):
+            continue
+        matched = m.group(0)
+        abs_s = base_offset + s
+        if "://" in matched or full_text[max(0, abs_s - 3) : abs_s].endswith("://"):
+            continue
+        sep_idx = max(matched.rfind("/"), matched.rfind("\\"))
+        if sep_idx < 0:
+            continue
+        tail_raw = matched[sep_idx + 1 :]
+        file_name = tail_raw.rstrip(".,;:!?)]}\"'")
+        trim_len = len(tail_raw) - len(file_name)
+        eff_end = e - trim_len
+        full_trimmed = matched[: len(matched) - trim_len]
+        full_norm = full_trimmed.replace("\\", "/").rstrip("/")
+        if case_fold:
+            full_norm = full_norm.lower()
+        abs_eff_end = base_offset + eff_end
+        if full_norm in root_norms:
+            raw_spans.append((abs_s, abs_eff_end, abs_s, abs_eff_end, ""))
+        else:
+            raw_spans.append((abs_s, abs_eff_end, abs_s, abs_s + sep_idx + 1, file_name))
+
+    raw_spans.sort(key=lambda item: item[0])
+    return raw_spans
+
+
+def _extract_paths_from_text(
+    text: str, root_norms: set[str], case_fold: bool
+) -> list[tuple[int, int, str]]:
+    """Extract (folder_start, folder_end, file_name) tuples for paths found in text."""
+    if "/" not in text and "\\" not in text:
+        return []
+
+    if len(text) <= _SCAN_EDGE_CHARS * 2:
+        spans = _extract_chunk_paths(text, 0, text, root_norms, case_fold)
+        selected = spans[:_MAX_EXTRACTED_PATHS]
+    else:
+        head_spans = _extract_chunk_paths(
+            text, 0, text[:_SCAN_EDGE_CHARS], root_norms, case_fold
+        )
+        tail_offset = len(text) - _SCAN_EDGE_CHARS
+        tail_spans = _extract_chunk_paths(
+            text, tail_offset, text[tail_offset:], root_norms, case_fold
+        )
+        if len(head_spans) + len(tail_spans) <= _MAX_EXTRACTED_PATHS:
+            selected = head_spans + tail_spans
+        else:
+            tail_keep = min(
+                len(tail_spans),
+                max(_MAX_EXTRACTED_PATHS // 2, _MAX_EXTRACTED_PATHS - len(head_spans)),
+            )
+            head_keep = _MAX_EXTRACTED_PATHS - tail_keep
+            head_part = head_spans[:head_keep] if head_keep > 0 else []
+            tail_part = tail_spans[-tail_keep:] if tail_keep > 0 else []
+            selected = head_part + tail_part
+
+    return [(fs, fe, fn) for _, _, fs, fe, fn in selected]
+
+
+def _mask_folder_spans(text: str, paths: list[tuple[int, int, str]]) -> str:
+    """Replace folder spans in text with spaces, leaving prose and file names intact."""
+    out: list[str] = []
+    cursor = 0
+    for fs, fe, _ in paths:
+        if fs < cursor:
+            continue
+        out.append(text[cursor:fs])
+        out.append(" ")
+        cursor = fe
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _match_text_only_pids(
+    text: str,
+    registry: dict[str, Entry],
+    alias_map: dict[str, tuple[set[str], str]],
+    case_fold: bool,
+    active_set: set[str],
+) -> set[str]:
+    """Return project IDs matched directly in ``text`` via id, alias, root path, or weak-in-group."""
+    if not text:
+        return set()
+    hits: set[str] = set()
+    tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9_-]+", text)}
+    for pid in registry:
+        if re.fullmatch(r"[A-Za-z0-9_-]+", pid):
+            if pid.lower() in tokens:
+                hits.add(pid)
+        else:
+            pattern = rf"(?<![A-Za-z0-9_-]){re.escape(pid)}(?![A-Za-z0-9_-])"
+            if re.search(pattern, text, re.IGNORECASE):
+                hits.add(pid)
+
+    for norm_alias, (pids, _) in alias_map.items():
+        if len(pids) == 1 and _match_phrase(norm_alias, text):
+            hits.add(next(iter(pids)))
+
+    norm_text = text.replace("\\", "/")
+    cmp_text = norm_text.lower() if case_fold else norm_text
+    for pid, entry in registry.items():
+        norm_root = str(entry.root).replace("\\", "/").rstrip("/")
+        if not norm_root:
+            continue
+        cmp_root = norm_root.lower() if case_fold else norm_root
+        start = 0
+        while True:
+            idx = cmp_text.find(cmp_root, start)
+            if idx == -1:
+                break
+            after = idx + len(cmp_root)
+            if after == len(cmp_text) or cmp_text[after] in ("/", "\\"):
+                hits.add(pid)
+                break
+            start = idx + 1
+
+    anchors = active_set | hits
+    active_groups: dict[str, set[str]] = {}
+    for pid in anchors:
+        e = registry.get(pid)
+        if e and e.group:
+            active_groups.setdefault(e.group, set()).add(pid)
+    for group, group_anchors in active_groups.items():
+        group_projects = [e for e in registry.values() if e.group == group]
+        group_weak_map: dict[str, set[str]] = {}
+        for e in group_projects:
+            for w in e.weak_aliases:
+                raw_w = w.strip()
+                if len(raw_w) < 3:
+                    continue
+                group_weak_map.setdefault(raw_w.lower(), set()).add(e.id)
+        for norm_w, pids_in_group in group_weak_map.items():
+            if len(pids_in_group) == 1 and _match_phrase(norm_w, text):
+                cand_pid = next(iter(pids_in_group))
+                if any(p != cand_pid for p in group_anchors):
+                    hits.add(cand_pid)
+
+    return hits
 
 
 def resolve(
@@ -223,6 +435,7 @@ def resolve(
 
         # (b) Alias phrase match
         alias_map: dict[str, tuple[set[str], str]] = {}
+        fn_alias_map: dict[str, tuple[set[str], str]] = {}
         for pid, entry in registry.items():
             for alias in entry.aliases:
                 raw_alias = alias.strip()
@@ -232,6 +445,12 @@ def resolve(
                 if norm_alias not in alias_map:
                     alias_map[norm_alias] = (set(), raw_alias)
                 alias_map[norm_alias][0].add(pid)
+
+                fn_alias = _normalize_fn_token(norm_alias)
+                if len(fn_alias) >= 3:
+                    if fn_alias not in fn_alias_map:
+                        fn_alias_map[fn_alias] = (set(), raw_alias)
+                    fn_alias_map[fn_alias][0].add(pid)
 
         ambiguous_aliases: list[str] = []
         for norm_alias, (pids, display_phrase) in alias_map.items():
@@ -252,11 +471,13 @@ def resolve(
         )
         cmp_text = norm_text.lower() if case_fold else norm_text
 
+        root_norms: set[str] = set()
         for pid, entry in registry.items():
             norm_root = str(entry.root).replace("\\", "/").rstrip("/")
             if not norm_root:
                 continue
             cmp_root = norm_root.lower() if case_fold else norm_root
+            root_norms.add(cmp_root)
 
             start = 0
             while True:
@@ -268,6 +489,44 @@ def resolve(
                     add_match(pid, "path")
                     break
                 start = idx + 1
+
+        # (c2) File-name cues from paths in text ('-', '_', and space are equal)
+        paths = _extract_paths_from_text(text, root_norms, case_fold)
+        fn_targets: list[tuple[str, str]] = []
+        for _, _, file_name in paths:
+            if not file_name:
+                continue
+            stem = (
+                file_name.rsplit(".", 1)[0]
+                if ("." in file_name and not file_name.startswith("."))
+                else file_name
+            )
+            norm_stem = _normalize_fn_token(stem)
+            norm_full_fn = _normalize_fn_token(file_name)
+            if norm_stem or norm_full_fn:
+                fn_targets.append((norm_stem, norm_full_fn))
+
+        file_name_matches: set[str] = set()
+        for norm_stem, norm_full_fn in fn_targets:
+            for pid in registry:
+                pid_norm = _normalize_fn_token(pid.lower())
+                if len(pid_norm) < 2:
+                    continue
+                target_fn = norm_full_fn if "." in pid_norm else norm_stem
+                if target_fn and _match_phrase(pid_norm, target_fn, min_len=2):
+                    add_match(pid, "id")
+                    file_name_matches.add(pid)
+
+            for fn_alias, (pids, display_phrase) in fn_alias_map.items():
+                target_fn = norm_full_fn if "." in fn_alias else norm_stem
+                if target_fn and _match_phrase(fn_alias, target_fn):
+                    if len(pids) > 1:
+                        if display_phrase not in ambiguous_aliases:
+                            ambiguous_aliases.append(display_phrase)
+                    elif len(pids) == 1:
+                        target_pid = next(iter(pids))
+                        add_match(target_pid, "alias")
+                        file_name_matches.add(target_pid)
 
         # (d) CWD match: longest registered root equal to or containing cwd at directory boundary
         if cwd:
@@ -305,6 +564,7 @@ def resolve(
         for group, group_anchors in active_groups.items():
             group_projects = [e for e in registry.values() if e.group == group]
             group_weak_map: dict[str, tuple[set[str], str]] = {}
+            fn_weak_map: dict[str, tuple[set[str], str]] = {}
             for e in group_projects:
                 for w in e.weak_aliases:
                     raw_w = w.strip()
@@ -314,6 +574,12 @@ def resolve(
                     if norm_w not in group_weak_map:
                         group_weak_map[norm_w] = (set(), raw_w)
                     group_weak_map[norm_w][0].add(e.id)
+
+                    fn_w = _normalize_fn_token(norm_w)
+                    if len(fn_w) >= 3:
+                        if fn_w not in fn_weak_map:
+                            fn_weak_map[fn_w] = (set(), raw_w)
+                        fn_weak_map[fn_w][0].add(e.id)
 
             for norm_w, (pids_in_group, display_phrase) in group_weak_map.items():
                 if _match_phrase(norm_w, text):
@@ -326,8 +592,48 @@ def resolve(
                         if other_anchors:
                             add_match(cand_pid, "weak-in-group")
 
-        # Sort matches by cue strength then id
-        sorted_matches = sorted(matched.items(), key=lambda item: (item[1][0], item[0]))
+            for fn_w, (pids_in_group, display_phrase) in fn_weak_map.items():
+                for norm_stem, norm_full_fn in fn_targets:
+                    target_fn = norm_full_fn if "." in fn_w else norm_stem
+                    if target_fn and _match_phrase(fn_w, target_fn):
+                        if len(pids_in_group) > 1:
+                            if display_phrase not in ambiguous_aliases:
+                                ambiguous_aliases.append(display_phrase)
+                        elif len(pids_in_group) == 1:
+                            cand_pid = next(iter(pids_in_group))
+                            other_anchors = [p for p in group_anchors if p != cand_pid]
+                            if other_anchors:
+                                add_match(cand_pid, "weak-in-group")
+                                file_name_matches.add(cand_pid)
+
+        # File name beats folder: if a project matches through a file name while
+        # another matches only through a folder part of a path, promote file-name
+        # matches ahead of folder-only matches.
+        folder_only_matches: set[str] = set()
+        if paths and file_name_matches and len(matched) > 1:
+            non_folder_text = _mask_folder_spans(text, paths)
+            non_folder_hits = _match_text_only_pids(
+                non_folder_text, registry, alias_map, case_fold, active_set
+            )
+            for pid in matched:
+                if pid not in file_name_matches and pid not in non_folder_hits:
+                    folder_only_matches.add(pid)
+
+        if file_name_matches and folder_only_matches:
+            def _tier(pid: str) -> int:
+                if pid in file_name_matches:
+                    return 0
+                if pid in folder_only_matches:
+                    return 2
+                return 1
+
+            sorted_matches = sorted(
+                matched.items(),
+                key=lambda item: (_tier(item[0]), item[1][0], item[0]),
+            )
+        else:
+            # Sort matches by cue strength then id
+            sorted_matches = sorted(matched.items(), key=lambda item: (item[1][0], item[0]))
         final_ids = [pid for pid, _ in sorted_matches[:4]]
         final_reasons = {pid: reason for pid, (_, reason) in sorted_matches[:4]}
 

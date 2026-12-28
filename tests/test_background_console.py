@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
 import inspect
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +18,8 @@ if str(REPO_ROOT) not in sys.path:
 
 import agent_broker_entry as entry  # noqa: E402
 import agent_broker_mcp as broker  # noqa: E402
+
+_REAL_START_FLASH_WORKER = broker.start_flash_request_worker
 
 
 class _Kernel32:
@@ -164,14 +168,156 @@ class BackgroundConsoleTests(unittest.TestCase):
         ):
             start_source = inspect.getsource(getattr(broker, start_name))
             run_source = inspect.getsource(getattr(broker, run_name))
-            for marker in ("CREATE_NO_WINDOW", "DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
+            for marker in ("CREATE_NO_WINDOW", "CREATE_NEW_PROCESS_GROUP"):
                 self.assertIn(marker, start_source, f"{start_name}: {marker}")
+            for forbidden in ("DETACHED_PROCESS", "CREATE_NEW_CONSOLE"):
+                self.assertNotIn(forbidden, start_source, f"{start_name}: {forbidden}")
             self.assertIn("worker_pid = ?", start_source)
             self.assertIn("proc.pid", start_source)
             self.assertIn("status = 'error'", start_source)
             self.assertIn(table, run_source)
             self.assertIn("worker_completed_at", run_source)
             self.assertIn("completed_at", run_source)
+
+        flash_start_source = inspect.getsource(_REAL_START_FLASH_WORKER)
+        for marker in ("CREATE_NO_WINDOW", "CREATE_NEW_PROCESS_GROUP"):
+            self.assertIn(marker, flash_start_source, f"start_flash_request_worker: {marker}")
+        for forbidden in ("DETACHED_PROCESS", "CREATE_NEW_CONSOLE"):
+            self.assertNotIn(forbidden, flash_start_source, f"start_flash_request_worker: {forbidden}")
+        self.assertIn("worker_pid = ?", flash_start_source)
+        self.assertIn("proc.pid", flash_start_source)
+        self.assertIn("_flash_finalize_failure", flash_start_source)
+        for run_verb in ("run-flash-request", "run-decision-evaluator", "run-gemini-consult"):
+            self.assertIn(run_verb, flash_start_source)
+
+        finalize_source = inspect.getsource(broker._flash_finalize_row)
+        self.assertIn("flash_requests", finalize_source)
+        self.assertIn("worker_completed_at", finalize_source)
+        self.assertIn("completed_at", finalize_source)
+        for run_name in (
+            "run_flash_request_worker",
+            "run_decision_evaluator_worker",
+            "run_gemini_consult_worker",
+        ):
+            run_source = inspect.getsource(getattr(broker, run_name))
+            self.assertIn("flash_requests", run_source, run_name)
+
+    def test_no_worker_or_helper_launch_uses_detached_or_new_console(self):
+        source = (REPO_ROOT / "agent_broker_mcp.py").read_text(encoding="utf-8")
+        self.assertNotIn("DETACHED_PROCESS", source)
+        self.assertNotIn("CREATE_NEW_CONSOLE", source)
+
+    def test_worker_launchers_use_no_window_and_new_process_group_on_windows(self):
+        no_window = 0x08000000
+        new_group = 0x00000200
+        expected_flags = no_window | new_group
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            db_path = tmp_root / "state.sqlite"
+            opened_conns = []
+            orig_db_connect = broker.db_connect
+
+            def tracked_connect():
+                conn = orig_db_connect()
+                opened_conns.append(conn)
+                return conn
+
+            try:
+                with mock.patch.object(broker, "BROKER_DIR", tmp_root), \
+                     mock.patch.object(broker, "DB_PATH", db_path), \
+                     mock.patch.object(broker, "LOG_PATH", tmp_root / "broker.log"), \
+                     mock.patch.object(broker, "CONFIG_PATH", tmp_root / "config.json"), \
+                     mock.patch.object(broker, "_worker_log_path", side_effect=lambda kind, rid, *_a, **_kw: tmp_root / f"{kind}-{rid}.log"), \
+                     mock.patch.object(broker, "db_connect", side_effect=tracked_connect), \
+                     mock.patch.object(broker.os, "name", "nt"), \
+                     mock.patch.object(broker.subprocess, "CREATE_NO_WINDOW", no_window, create=True), \
+                     mock.patch.object(broker.subprocess, "CREATE_NEW_PROCESS_GROUP", new_group, create=True):
+                    broker.init_db()
+                    with contextlib.closing(broker.db_connect()) as conn, conn:
+                        conn.execute(
+                            "INSERT INTO codex_requests (id, project, root_path, prompt, status, created_at) "
+                            "VALUES (?, ?, ?, ?, 'queued', '2026-12-25T00:00:00Z')",
+                            ("codex-1", "proj", tmpdir, "prompt"),
+                        )
+                        conn.execute(
+                            "INSERT INTO claude_requests (id, project, root_path, prompt, status, created_at, target_model, cli_model) "
+                            "VALUES (?, ?, ?, ?, 'queued', '2026-12-25T00:00:00Z', 'sonnet', 'sonnet')",
+                            ("claude-1", "proj", tmpdir, "prompt"),
+                        )
+                        for rid, task_kind in (
+                            ("flash-1", "research"),
+                            ("eval-1", broker.DECISION_EVALUATOR_TASK_KIND),
+                            ("gemini-1", broker.GEMINI_CONSULT_TASK_KIND),
+                        ):
+                            conn.execute(
+                                "INSERT INTO flash_requests (id, project, root_path, prompt, status, created_at, task_kind) "
+                                "VALUES (?, ?, ?, ?, 'queued', '2026-12-25T00:00:00Z', ?)",
+                                (rid, "proj", tmpdir, "prompt", task_kind),
+                            )
+
+                    cases = [
+                        (broker.start_codex_request_worker, "codex-1", "run-codex-request"),
+                        (broker.start_claude_request_worker, "claude-1", "run-claude-request"),
+                        (_REAL_START_FLASH_WORKER, "flash-1", "run-flash-request"),
+                        (_REAL_START_FLASH_WORKER, "eval-1", "run-decision-evaluator"),
+                        (_REAL_START_FLASH_WORKER, "gemini-1", "run-gemini-consult"),
+                    ]
+                    for idx, (starter, rid, expected_verb) in enumerate(cases, start=9001):
+                        proc = mock.Mock(pid=idx)
+                        with mock.patch.object(broker.subprocess, "Popen", return_value=proc) as popen:
+                            res = starter(rid)
+                        self.assertTrue(res.get("started"), f"{rid}: {res}")
+                        self.assertEqual(res.get("pid"), idx)
+                        args = popen.call_args.args[0]
+                        kwargs = popen.call_args.kwargs
+                        self.assertIn(expected_verb, args)
+                        self.assertEqual(kwargs["creationflags"], expected_flags)
+                        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+                        self.assertEqual(kwargs["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+            finally:
+                for conn in opened_conns:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def test_worker_run_modes_hide_private_console_and_preserve_shared_console(self):
+        worker_modes = (
+            "bridge",
+            "run-codex-request",
+            "run-claude-request",
+            "run-flash-request",
+            "run-decision-evaluator",
+            "run-gemini-consult",
+        )
+        for mode in worker_modes:
+            user32_private = _User32()
+            windll_private = mock.Mock(kernel32=_Kernel32(1), user32=user32_private)
+            with mock.patch.object(entry.os, "name", "nt"), \
+                 mock.patch.object(entry.sys, "frozen", True, create=True), \
+                 mock.patch.object(ctypes, "windll", windll_private, create=True):
+                self.assertTrue(entry._hide_private_console_for_background_mode(mode), mode)
+            self.assertEqual(user32_private.calls, [(123, 0)], mode)
+
+            user32_shared = _User32()
+            windll_shared = mock.Mock(kernel32=_Kernel32(2), user32=user32_shared)
+            with mock.patch.object(entry.os, "name", "nt"), \
+                 mock.patch.object(entry.sys, "frozen", True, create=True), \
+                 mock.patch.object(ctypes, "windll", windll_shared, create=True):
+                self.assertFalse(entry._hide_private_console_for_background_mode(mode), mode)
+            self.assertEqual(user32_shared.calls, [], mode)
+
+        for interactive_mode in ("doctor", "version", "setup"):
+            user32_interactive = _User32()
+            windll_interactive = mock.Mock(kernel32=_Kernel32(1), user32=user32_interactive)
+            with mock.patch.object(entry.os, "name", "nt"), \
+                 mock.patch.object(entry.sys, "frozen", True, create=True), \
+                 mock.patch.object(ctypes, "windll", windll_interactive, create=True):
+                self.assertFalse(
+                    entry._hide_private_console_for_background_mode(interactive_mode),
+                    interactive_mode,
+                )
+            self.assertEqual(user32_interactive.calls, [], interactive_mode)
 
 
 if __name__ == "__main__":

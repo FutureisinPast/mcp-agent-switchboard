@@ -374,8 +374,8 @@ class DynamicAntigravityRoleTests(unittest.TestCase):
             self._research_package("What changed?", " what changed? ")
         with self.assertRaisesRegex(ValueError, "nonempty"):
             self._research_package(" ")
-        with self.assertRaisesRegex(ValueError, "item 1 is 501 characters; the limit is 500"):
-            self._research_package("x" * 501)
+        with self.assertRaisesRegex(ValueError, r"item 1 is 751 characters; the limit is 750 \(target 500\)"):
+            self._research_package("x" * 751)
 
     def test_research_accepts_mcp_iterable_proxy_and_json_array_string(self):
         class ArrayProxy:

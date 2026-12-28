@@ -71,7 +71,27 @@ def _payload(package_id: str, paths: list[Path | str], *, status: str = "complet
         "next_action": "verify",
         "brain_verification_required": "required",
     }
-    return json.dumps({"status": "SUCCESS", "model": MODEL, "structured_output": structured})
+    return json.dumps({
+        "status": "SUCCESS", "model": MODEL, "conversation_id": "conv-repo-staging", "structured_output": structured,
+    })
+
+
+def _write_bound_transcript(agy_home: Path, package_id: str) -> None:
+    record = {
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "content": (
+            f"Package ID: {package_id}\n"
+            "<USER_SETTINGS_CHANGE>\n"
+            "The user changed setting `Model Selection` from None to Gemini 3.7 Flash (High). "
+            "No need to comment on this change\n"
+            "</USER_SETTINGS_CHANGE>"
+        ),
+    }
+    _write(
+        agy_home, "brain/conv-repo-staging/.system_generated/logs/transcript.jsonl",
+        json.dumps(record) + "\n",
+    )
 
 
 def _patch_broker_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -128,6 +148,7 @@ def _run_cli_with_worker(
         seen["cwd"] = Path(cwd)
         seen["env"] = dict(kwargs.get("extra_env") or {})
         out = worker_fn(Path(cwd), seen)
+        _write_bound_transcript(tmp_path / "agy", package["package_id"])
         return (0, out, "")
 
     monkeypatch.setattr(broker, "load_config", lambda: {})

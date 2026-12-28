@@ -45,6 +45,11 @@ def _datas():
         p = os.path.join(ROOT, name)
         if os.path.exists(p):
             items.append((p, "."))
+    # Project-map viewer: template + vendored libs (MIT) -> bundle so export works from the exe.
+    for rel in ("project_map_viewer", os.path.join("project_map_viewer", "vendor")):
+        for p in glob.glob(os.path.join(ROOT, rel, "*")):
+            if os.path.isfile(p):
+                items.append((p, rel))
     return items
 
 
@@ -54,8 +59,11 @@ a = Analysis(
     binaries=[],
     datas=_datas(),
     hiddenimports=['tomli', 
-        "agent_broker_mcp", "setup", "model_roles", "routing_gate", "atomic_io", "hierarchy_install",
+        "agent_broker_mcp", "setup", "model_roles", "model_releases", "cli_copies", "routing_gate", "atomic_io", "hierarchy_install",
         "flash_manifest", "project_resolver", "availability_reset", "project_notes", "broker_layout",
+        "run_ledger", "same_vendor_native",
+        "project_map", "project_map_events", "project_map_index", "project_map_import", "project_map_export",
+        "setup_sync", "cryptography.hazmat.primitives.ciphers.aead",
         "tiktoken", "tiktoken_ext", "tiktoken_ext.openai_public",
     ],
     hookspath=[],

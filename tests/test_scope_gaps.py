@@ -204,13 +204,12 @@ class ScopeGapsValidatorTests(ScopeGapsBase):
         )
         return payload
 
-    def test_question_gap_requires_a_listed_research_gap(self):
+    def test_question_gap_without_listed_research_gap_is_downgraded_not_rejected(self):
+        # F1/F36 (1.0.82): an answered research question whose scope_gaps entry has no matching
+        # research_coverage gap is no longer thrown away; the validator accepts it and the
+        # outcome is downgraded to completed_with_gaps with a caveat (see test_result_condensation).
         package = self._research_package()
-        self.assertRejected(
-            package,
-            self._research_payload(package, gaps=[]),
-            "scope_gaps entry affects question 1 but research_coverage lists no gap for it",
-        )
+        self.assertAccepted(package, self._research_payload(package, gaps=[]))
 
     def test_question_gap_accepted_when_research_gap_is_listed(self):
         package = self._research_package()

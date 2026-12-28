@@ -6,9 +6,13 @@ agy/codex/claude CLI is ever started here.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import json
 import os
+import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -23,8 +27,8 @@ if str(REPO_ROOT) not in sys.path:
 import agent_broker_mcp as broker  # noqa: E402
 
 _REAL_START = broker.start_flash_request_worker  # captured before tests/conftest.py stubs it
-EVALUATOR = "gemini-4-neon-high"
-EVALUATOR_HEAVY = "gemini-4-neon-xhigh"
+EVALUATOR = "gemini-4-neon-xhigh"
+EVALUATOR_HEAVY = "gemini-4-carbon-high"
 REVIEW = {
     "verdict": "modify",
     "issues": ["Rollback path is unstated."],
@@ -83,12 +87,56 @@ def _ok_evaluator(model, brief, *, package_id, complexity, **_kw):
     return {"status": "completed", "review": dict(REVIEW)}
 
 
+def _cleanup_temp_dir(tmp_dir: tempfile.TemporaryDirectory, *, attempts: int = 10) -> None:
+    """Remove a TemporaryDirectory with bounded retries for transient Windows locks."""
+    root = Path(tmp_dir.name)
+    last_exc: OSError | None = None
+    try:
+        for attempt in range(attempts):
+            if not root.exists():
+                return
+            try:
+                shutil.rmtree(root)
+                if not root.exists():
+                    return
+            except OSError as exc:
+                last_exc = exc
+                gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.02 * (attempt + 1))
+        if root.exists() and last_exc is not None:
+            raise last_exc
+    finally:
+        tmp_dir.cleanup()
+
+
+@contextlib.contextmanager
+def _managed_temp_dir():
+    tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    try:
+        yield tmp_dir.name
+    finally:
+        _cleanup_temp_dir(tmp_dir)
+
+
 class EvaluatorTestCase(unittest.TestCase):
     def setUp(self):
         broker._FLAGSHIP_AVAILABILITY_LATCHES.clear()
         broker._DECISION_EVALUATOR_REVIEWS.clear()
-        self._home_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._home_dir.cleanup)
+        self._home_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(_cleanup_temp_dir, self._home_dir)
+        self._opened_conns: list[sqlite3.Connection] = []
+        self.addCleanup(self._close_opened_conns)
+        real_db_connect = broker.db_connect
+
+        def _tracked_db_connect() -> sqlite3.Connection:
+            conn = real_db_connect()
+            self._opened_conns.append(conn)
+            return conn
+
+        db_patch = mock.patch.object(broker, "db_connect", side_effect=_tracked_db_connect)
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
         home = Path(self._home_dir.name)
         home_patch = mock.patch.object(Path, "home", return_value=home)
         home_patch.start()
@@ -106,6 +154,15 @@ class EvaluatorTestCase(unittest.TestCase):
             "AGENT_BROKER_DECISION_EVALUATOR_MODEL",
         ):
             os.environ.pop(name, None)
+
+    def _close_opened_conns(self) -> None:
+        for conn in self._opened_conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._opened_conns.clear()
+        gc.collect()
 
     def tearDown(self):
         broker._FLAGSHIP_AVAILABILITY_LATCHES.clear()
@@ -533,7 +590,7 @@ class BackgroundEvaluatorTests(EvaluatorTestCase):
         self.assertIn('"verdict":"modify"', consult.call_args_list[0].args[1]["prompt"])
 
     def test_agent_broker_home_selects_the_store(self):
-        with tempfile.TemporaryDirectory() as other:
+        with _managed_temp_dir() as other:
             with mock.patch.dict(os.environ, {"AGENT_BROKER_HOME": other}):
                 path = broker._decision_evaluator_review_path(self.SESSION, self.WP)
             self.assertTrue(str(path).startswith(str(Path(other))))
@@ -688,7 +745,7 @@ import pytest as _pytest
 
 
 @_pytest.fixture(autouse=True)
-def _pin_live_neon_catalog(monkeypatch):
-    """Keep these tests independent of the live agy catalog: with no live Neon found,
+def _pin_live_gemini_catalog(monkeypatch):
+    """Keep these tests independent of the live agy catalog: with no live Gemini found,
     the evaluator falls back to the default constants these tests assert."""
-    monkeypatch.setattr(broker, "_newest_live_neon", lambda level: None)
+    monkeypatch.setattr(broker, "_newest_live_gemini", lambda family, level: None)

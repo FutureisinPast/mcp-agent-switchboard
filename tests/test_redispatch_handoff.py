@@ -1,6 +1,10 @@
+import gc
 import json
+import shutil
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,17 +17,48 @@ import agent_broker_mcp as broker  # noqa: E402
 import switchboard_version  # noqa: E402
 
 
+def _cleanup_temp_dir(tmp_dir: tempfile.TemporaryDirectory, *, attempts: int = 10) -> None:
+    """Remove a TemporaryDirectory with bounded retries for transient Windows locks."""
+    root = Path(tmp_dir.name)
+    last_exc: OSError | None = None
+    try:
+        for attempt in range(attempts):
+            if not root.exists():
+                return
+            try:
+                shutil.rmtree(root)
+                if not root.exists():
+                    return
+            except OSError as exc:
+                last_exc = exc
+                gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.02 * (attempt + 1))
+        if root.exists() and last_exc is not None:
+            raise last_exc
+    finally:
+        tmp_dir.cleanup()
+
+
 class RedispatchHandoffBase(unittest.TestCase):
     """Shared fixtures for fix-and-redispatch handoff and not_found 1-probe tests."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp_root = Path(self._tmp.name)
         (self.tmp_root / "src").mkdir(parents=True, exist_ok=True)
         (self.tmp_root / "src" / "alpha.py").write_text("VALUE = 1\n", encoding="utf-8")
         self.broker_dir = self.tmp_root / ".agent-broker"
         self.broker_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.broker_dir / "state.sqlite"
+        self._opened_conns: list[sqlite3.Connection] = []
+        real_db_connect = broker.db_connect
+
+        def _tracked_db_connect() -> sqlite3.Connection:
+            conn = real_db_connect()
+            self._opened_conns.append(conn)
+            return conn
+
         self.patches = [
             mock.patch.object(broker, "BROKER_DIR", self.broker_dir),
             mock.patch.object(broker, "DB_PATH", self.db_path),
@@ -40,15 +75,25 @@ class RedispatchHandoffBase(unittest.TestCase):
                 self.broker_dir / "flash-quarantine.lock",
             ),
             mock.patch.object(broker, "_MCP_CLIENT_NAME", "codex-vscode"),
+            mock.patch.object(broker, "db_connect", side_effect=_tracked_db_connect),
         ]
         for patcher in self.patches:
             patcher.start()
         broker.init_db()
 
     def tearDown(self) -> None:
-        for patcher in reversed(self.patches):
-            patcher.stop()
-        self._tmp.cleanup()
+        try:
+            for patcher in reversed(self.patches):
+                patcher.stop()
+            for conn in self._opened_conns:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            self._opened_conns.clear()
+            gc.collect()
+        finally:
+            _cleanup_temp_dir(self._tmp)
 
     def read_only_package(
         self,

@@ -120,10 +120,11 @@ def _outer_payload(package: dict, *, with_ids: bool = True, status: str = "SUCCE
 
 class TrailingMalformedToolCallTests(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         tmp_root = Path(self._tmp.name)
         self.ws = tmp_root / "ws"
+        self.agy_home = tmp_root / "agy"
         self.worker_file = self.ws / "src" / "worker.py"
         self.worker_file.parent.mkdir(parents=True, exist_ok=True)
         self.worker_file.write_text("VALUE = 1\n", encoding="utf-8")
@@ -132,6 +133,8 @@ class TrailingMalformedToolCallTests(unittest.TestCase):
             mock.patch.object(broker, "QUARANTINE_ROOT", tmp_root / "q" / "rejected"),
             mock.patch.object(broker, "QUARANTINE_LOCK_PATH", tmp_root / "q" / ".prune.lock"),
             mock.patch.object(broker, "WORKER_LOG_DIR", tmp_root / "flash-logs"),
+            mock.patch.object(broker, "_antigravity_cli_home", return_value=self.agy_home),
+            mock.patch.object(broker, "FLASH_TRANSCRIPT_WAIT_SECONDS", 0.0),
             mock.patch.object(broker, "_flash_apply_dir", return_value=tmp_root / "flash-apply"),
             mock.patch.object(broker, "_quarantine_last_prune_at", 0.0),
             mock.patch.dict(broker._FLASH_APPLY_MEMORY, {}, clear=True),
@@ -139,6 +142,24 @@ class TrailingMalformedToolCallTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def _write_bound_transcript(self, package_id: str, conversation_id: str) -> None:
+        transcript = (
+            self.agy_home / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": (
+                f"Package ID: {package_id}\n"
+                "<USER_SETTINGS_CHANGE>\n"
+                "The user changed setting `Model Selection` from None to Gemini 3.7 Flash (High). "
+                "No need to comment on this change\n"
+                "</USER_SETTINGS_CHANGE>"
+            ),
+        }
+        transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
 
     def _dispatch(self, package: dict, outer: dict, *, edit_staged: bool = True, edit_extra: str | None = None, mode: str = "accept-edits") -> str:
         def fake_run(command, cwd, *args, **kwargs):
@@ -148,6 +169,8 @@ class TrailingMalformedToolCallTests(unittest.TestCase):
                 extra = Path(cwd) / edit_extra
                 extra.parent.mkdir(parents=True, exist_ok=True)
                 extra.write_text("extra = 1\n", encoding="utf-8")
+            if mode == "accept-edits":
+                self._write_bound_transcript(package["package_id"], outer["conversation_id"])
             return (0, json.dumps(outer), "")
 
         with mock.patch.object(broker, "load_config", return_value={}), \
@@ -194,6 +217,7 @@ class TrailingMalformedToolCallTests(unittest.TestCase):
         envelope = json.loads(raw)
         self.assertEqual(envelope["disposition"], "accepted_with_caveats")
         self.assertEqual(envelope["worker_status"], "completed_with_caveats")
+        self.assertEqual(envelope["cli"]["attestation"], "transcript")
         self.assertEqual(envelope["caveats"], [{"code": "agy_malformed_tool_call", "detail": long_err[:200]}])
         self.assertEqual(self.worker_file.read_text(encoding="utf-8"), "VALUE = 2\n")
 

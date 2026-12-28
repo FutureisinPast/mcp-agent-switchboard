@@ -49,6 +49,37 @@ def test_last_trusted_settings_record_wins(monkeypatch):
     assert broker._extract_model_from_transcript_text(text) == "gemini-4-hydrogen-xhigh"
 
 
+def test_later_trusted_selection_cannot_attest_write_without_first_record_selection(monkeypatch, tmp_path):
+    _catalog(monkeypatch)
+    monkeypatch.setattr(broker, "_antigravity_cli_home", lambda: tmp_path)
+    transcript = broker._flash_transcript_path("conv")
+    transcript.parent.mkdir(parents=True)
+    first = _rec("USER_EXPLICIT", "USER_INPUT", "Package ID: WP-BOUND\nInspect the work package.")
+    transcript.write_text(first + "\n" + _settings("Gemini 4 Hydrogen (High)") + "\n", encoding="utf-8")
+    model, _, diag = broker._resolve_flash_attestation(
+        "WP-BOUND", "conv", 0.0, wait_seconds=0.0, require_bound=True,
+        requested_model="gemini-4-hydrogen-high",
+    )
+    assert model is None
+    assert diag["reason"] == "no_trusted_settings_record"
+    assert broker._attest_flash_model_from_transcript("conv") == "gemini-4-hydrogen-high"
+
+
 def test_plain_text_legacy_line_still_works(monkeypatch):
     _catalog(monkeypatch)
     assert broker._extract_model_from_transcript_text("The user " + SEL.format(old="None", new="Gemini 4 Hydrogen (High)") + "\n") == "gemini-4-hydrogen-high"
+
+
+def test_only_last_block_counts_and_trailing_whitespace_is_allowed(monkeypatch):
+    _catalog(monkeypatch)
+    first = f"<USER_SETTINGS_CHANGE>{SEL.format(old='None', new='Gemini 4 Hydrogen (High)')}</USER_SETTINGS_CHANGE>"
+    last = f"<USER_SETTINGS_CHANGE>{SEL.format(old='None', new='Gemini 4 Hydrogen (XHigh)')}</USER_SETTINGS_CHANGE>"
+    assert broker._extract_model_from_transcript_text(
+        _rec("USER_EXPLICIT", "USER_INPUT", first + "\n" + last + "\n \t")
+    ) == "gemini-4-hydrogen-xhigh"
+    assert broker._extract_model_from_transcript_text(
+        _rec("USER_EXPLICIT", "USER_INPUT", first + "\n<USER_SETTINGS_CHANGE>unrelated</USER_SETTINGS_CHANGE>")
+    ) is None
+    assert broker._extract_model_from_transcript_text(
+        _rec("USER_EXPLICIT", "USER_INPUT", first + "\n" + last + "\nfurther caller text")
+    ) is None

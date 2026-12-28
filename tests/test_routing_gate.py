@@ -1,6 +1,7 @@
 """Focused stdlib-only tests for routing_gate.py."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -18,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import project_resolver  # noqa: E402
 import routing_gate  # noqa: E402
 
 DIRECT_BRAIN_LABOUR = (
@@ -28,22 +30,59 @@ DIRECT_BRAIN_LABOUR = (
 
 class RoutingGateTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
-        self.state_dir = Path(self.tmp.name) / "routing-gate"
-        self.evidence_dir = Path(self.tmp.name) / "context-evidence"
-        self.db_path = Path(self.tmp.name) / "state.sqlite"
-        self.state_patch = mock.patch.object(routing_gate, "STATE_DIR", self.state_dir)
-        self.evidence_patch = mock.patch.object(
-            routing_gate, "EVIDENCE_DIR", self.evidence_dir
+        root = Path(self.tmp.name)
+        self.broker_home = root / "broker-home"
+        self.user_home = root / "user-home"
+        self.broker_home.mkdir(parents=True, exist_ok=True)
+        self.user_home.mkdir(parents=True, exist_ok=True)
+        self.state_dir = root / "routing-gate"
+        self.evidence_dir = root / "context-evidence"
+        self.db_path = root / "state.sqlite"
+        project_resolver.clear_cache()
+        self.addCleanup(project_resolver.clear_cache)
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        for attr, value in (
+            ("STATE_DIR", self.state_dir),
+            ("EVIDENCE_DIR", self.evidence_dir),
+            ("DB_PATH", self.db_path),
+            ("BROKER_HOME", self.broker_home),
+            ("DIRECT_LABOUR_LIMIT", routing_gate.DIRECT_LABOUR_LIMIT_DEFAULT),
+            ("STATE_LOCK_TIMEOUT_SECONDS", max(float(routing_gate.STATE_LOCK_TIMEOUT_SECONDS), 20.0)),
+        ):
+            self.stack.enter_context(mock.patch.object(routing_gate, attr, value))
+        self.stack.enter_context(mock.patch.object(Path, "home", return_value=self.user_home))
+        self.stack.enter_context(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.user_home),
+                    "USERPROFILE": str(self.user_home),
+                    "AGENT_BROKER_HOME": str(self.broker_home),
+                    "AGENT_BROKER_CHILD": "",
+                    routing_gate.GATE_MODE_ENV: "enforce",
+                    routing_gate.AUDIT_MODE_ENV: "on-demand",
+                    routing_gate.NATIVE_FLASH_SKIP_ENV: "off",
+                    routing_gate.OVERRIDE_CAP_ENV: "off",
+                    "AGENT_BROKER_OVERRIDE_MAX_BUDGET": "12",
+                    "AGENT_BROKER_OVERRIDE_HOURLY_BUDGET": "12",
+                    "AGENT_BROKER_PROJECT_CONTEXT": "0",
+                    "AGENT_BROKER_PROJECT_NOTE_REMINDER": "0",
+                    "AGENT_BROKER_CODE_GRAPH_HOME": str(root / "code-graph-home"),
+                    "AGENT_BROKER_CODE_GRAPH_PROJECTS": str(root / "code-graph-projects.json"),
+                    "AGENT_BROKER_STATE_LOCK_TIMEOUT": "20",
+                },
+                clear=False,
+            )
         )
-        self.db_patch = mock.patch.object(routing_gate, "DB_PATH", self.db_path)
-        self.state_patch.start()
-        self.evidence_patch.start()
-        self.db_patch.start()
-        self.addCleanup(self.state_patch.stop)
-        self.addCleanup(self.evidence_patch.stop)
-        self.addCleanup(self.db_patch.stop)
+        for leaked_key in (
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "AGENT_BROKER_DIRECT_LABOUR_LIMIT",
+        ):
+            os.environ.pop(leaked_key, None)
 
     @staticmethod
     def payload(message=""):
@@ -1267,7 +1306,7 @@ class RoutingGateTests(unittest.TestCase):
             self.assertEqual(routing_gate.routing_report_cli([]), 0)
         report = "".join(str(c.args[0]) for c in write.call_args_list)
         self.assertIn("Routing report: new-session", report)
-        self.assertIn("Total direct labour: 0", report)
+        self.assertIn("Direct labour: 0", report)
 
     def test_routing_report_last_explicitly_selects_historical_state(self):
         routing_gate._write_state("historical", {"direct_labour_count": 2})
@@ -1982,6 +2021,333 @@ class RoutingGateTests(unittest.TestCase):
         # Check UserPromptSubmit text
         prompt_result = routing_gate.user_prompt_submit({"session_id": "session-secret", "prompt": "what now?"})
         self.assertNotIn(secret, json.dumps(prompt_result))
+
+    def test_mix_assigned_native_effort_claude_and_codex(self) -> None:
+        session_id = "sess-gate-native-effort"
+        with mock.patch.dict(os.environ, {routing_gate.NATIVE_FLASH_SKIP_ENV: "enforce"}):
+            # 1. Mix assignment with native_effort='xhigh' recorded and survives reset_turn_state.
+            receipt_eff = "mix:" + "a" * 32
+            skip_eff = f"flash_skip: mix-assigned:{receipt_eff}"
+            assigned_eff = {
+                "status": "assigned_native",
+                "outcome": "assigned_native",
+                "work_package_id": "WP-EFF-1",
+                "receipt": receipt_eff,
+                "role": "workhorse",
+                "native_role": "economy-worker",
+                "native_effort": "xhigh",
+                "flash_skip_line": skip_eff,
+            }
+            routing_gate.post_tool_use({
+                "session_id": session_id,
+                "tool_name": "mcp__agent_switchboard__route_agent_task",
+                "tool_input": {"target_agent": "antigravity", "work_package_id": "WP-EFF-1"},
+                "tool_response": json.dumps(assigned_eff),
+            })
+            st = routing_gate._read_state(session_id)
+            self.assertEqual(st["mix_assignments"][receipt_eff]["native_effort"], "xhigh")
+            routing_gate.reset_turn_state(session_id)
+            self.assertEqual(
+                routing_gate._read_state(session_id)["mix_assignments"][receipt_eff]["native_effort"],
+                "xhigh",
+            )
+
+            # Missing effort on Claude Agent -> denied naming expected effort; receipt stays unconsumed.
+            missing = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "Agent",
+                "tool_use_id": "tu-eff-missing",
+                "_switchboard_host": "claude",
+                "tool_input": {
+                    "subagent_type": "economy-worker",
+                    "prompt": f"Implement\n{skip_eff}",
+                },
+            })
+            self.assertEqual(missing["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("xhigh", missing["hookSpecificOutput"]["permissionDecisionReason"])
+            self.assertFalse(routing_gate._read_state(session_id)["mix_assignments"][receipt_eff]["consumed"])
+
+            # Different effort on Claude Task -> denied naming expected effort.
+            wrong = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "Task",
+                "tool_use_id": "tu-eff-wrong",
+                "_switchboard_host": "claude",
+                "tool_input": {
+                    "subagent_type": "economy-worker",
+                    "effort": "medium",
+                    "prompt": f"Implement\n{skip_eff}",
+                },
+            })
+            self.assertEqual(wrong["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("xhigh", wrong["hookSpecificOutput"]["permissionDecisionReason"])
+            self.assertFalse(routing_gate._read_state(session_id)["mix_assignments"][receipt_eff]["consumed"])
+
+            # Matching effort (case-insensitive) on Claude Agent -> allowed and consumes receipt.
+            ok = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "Agent",
+                "tool_use_id": "tu-eff-ok",
+                "_switchboard_host": "claude",
+                "tool_input": {
+                    "subagent_type": "economy-worker",
+                    "effort": "XHigh",
+                    "prompt": f"Implement\n{skip_eff}",
+                },
+            })
+            self.assertEqual(ok, {})
+            self.assertTrue(routing_gate._read_state(session_id)["mix_assignments"][receipt_eff]["consumed"])
+
+            # 2. Assignment WITHOUT native_effort is not effort-checked even if effort is passed or omitted.
+            receipt_no_eff = "mix:" + "b" * 32
+            skip_no_eff = f"flash_skip: mix-assigned:{receipt_no_eff}"
+            assigned_no_eff = {
+                "status": "assigned_native",
+                "outcome": "assigned_native",
+                "work_package_id": "WP-EFF-2",
+                "receipt": receipt_no_eff,
+                "role": "reader",
+                "native_role": "Explore",
+                "flash_skip_line": skip_no_eff,
+            }
+            routing_gate.post_tool_use({
+                "session_id": session_id,
+                "tool_name": "mcp__agent_switchboard__route_agent_task",
+                "tool_input": {"target_agent": "antigravity", "work_package_id": "WP-EFF-2"},
+                "tool_response": json.dumps(assigned_no_eff),
+            })
+            self.assertNotIn(
+                "native_effort",
+                routing_gate._read_state(session_id)["mix_assignments"][receipt_no_eff],
+            )
+            ok_no_eff = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "Agent",
+                "tool_use_id": "tu-no-eff",
+                "_switchboard_host": "claude",
+                "tool_input": {
+                    "subagent_type": "Explore",
+                    "effort": "low",
+                    "prompt": f"Read files\n{skip_no_eff}",
+                },
+            })
+            self.assertEqual(ok_no_eff, {})
+            self.assertTrue(routing_gate._read_state(session_id)["mix_assignments"][receipt_no_eff]["consumed"])
+
+            # 3. Codex spawn_agent with native_effort recorded is NOT effort-checked.
+            receipt_cx = "mix:" + "c" * 32
+            skip_cx = f"flash_skip: mix-assigned:{receipt_cx}"
+            assigned_cx = {
+                "status": "assigned_native",
+                "outcome": "assigned_native",
+                "work_package_id": "WP-EFF-3",
+                "receipt": receipt_cx,
+                "role": "workhorse",
+                "native_role": "worker",
+                "native_effort": "xhigh",
+                "flash_skip_line": skip_cx,
+            }
+            routing_gate.post_tool_use({
+                "session_id": session_id,
+                "tool_name": "mcp__agent_switchboard__route_agent_task",
+                "tool_input": {"target_agent": "antigravity", "work_package_id": "WP-EFF-3"},
+                "tool_response": json.dumps(assigned_cx),
+            })
+            self.assertEqual(
+                routing_gate._read_state(session_id)["mix_assignments"][receipt_cx]["native_effort"],
+                "xhigh",
+            )
+            ok_cx = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "collaborationspawn_agent",
+                "tool_use_id": "tu-cx-no-eff",
+                "_switchboard_host": "codex",
+                "tool_input": {
+                    "agent_type": "worker",
+                    "effort": "low",
+                    "message": f"Implement\n{skip_cx}",
+                },
+            })
+            self.assertEqual(ok_cx, {})
+            self.assertTrue(routing_gate._read_state(session_id)["mix_assignments"][receipt_cx]["consumed"])
+
+    def test_review_panel_native_reviews_needed_two_entries_single_use(self) -> None:
+        session_id = "sess-gate-review-panel"
+        with mock.patch.dict(os.environ, {routing_gate.NATIVE_FLASH_SKIP_ENV: "enforce"}):
+            receipt_1 = "mix:" + "1" * 32
+            receipt_2 = "mix:" + "2" * 32
+            skip_1 = f"flash_skip: mix-assigned:{receipt_1}"
+            skip_2 = f"flash_skip: mix-assigned:{receipt_2}"
+            panel_result = {
+                "status": "panel_running",
+                "panel_id": "panel:11111111-1111-4111-8111-111111111111",
+                "work_package_id": "WP-REV-PANEL",
+                "members": [
+                    {
+                        "slot_id": "nat-opus",
+                        "agent": "native",
+                        "model": "opus",
+                        "effort": "high",
+                        "receipt": receipt_1,
+                        "status": "assigned_native",
+                    },
+                    {
+                        "slot_id": "nat-read",
+                        "agent": "native",
+                        "model": "reader",
+                        "effort": None,
+                        "receipt": receipt_2,
+                        "status": "assigned_native",
+                    },
+                ],
+                "native_reviews_needed": [
+                    {
+                        "status": "assigned_native",
+                        "outcome": "assigned_native",
+                        "work_package_id": "WP-REV-PANEL__nat-opus",
+                        "receipt": receipt_1,
+                        "role": "workhorse",
+                        "native_role": "economy-worker",
+                        "native_model": "opus",
+                        "native_effort": "high",
+                        "flash_skip_line": skip_1,
+                    },
+                    {
+                        "status": "assigned_native",
+                        "outcome": "assigned_native",
+                        "work_package_id": "WP-REV-PANEL__nat-read",
+                        "receipt": receipt_2,
+                        "native_role": "Explore",
+                        "flash_skip_line": skip_2,
+                    },
+                ],
+                "handoff_notices": [],
+                "instructions": "Spawn each native reviewer with its flash_skip line on its own prompt line.",
+            }
+            routing_gate.post_tool_use({
+                "session_id": session_id,
+                "tool_name": "mcp__agent_switchboard__route_agent_task",
+                "tool_input": {"target_agent": "antigravity", "task_kind": "review", "work_package_id": "WP-REV-PANEL"},
+                "tool_response": json.dumps(panel_result),
+            })
+
+            st = routing_gate._read_state(session_id)
+            self.assertIn(receipt_1, st["mix_assignments"])
+            self.assertIn(receipt_2, st["mix_assignments"])
+            self.assertEqual(st["mix_assignments"][receipt_1]["native_role"], "economy-worker")
+            self.assertEqual(st["mix_assignments"][receipt_1]["native_model"], "opus")
+            self.assertEqual(st["mix_assignments"][receipt_1]["native_effort"], "high")
+            self.assertEqual(st["mix_assignments"][receipt_1]["work_package_id"], "WP-REV-PANEL__nat-opus")
+            self.assertFalse(st["mix_assignments"][receipt_1]["consumed"])
+            self.assertEqual(st["mix_assignments"][receipt_2]["native_role"], "Explore")
+            self.assertEqual(st["mix_assignments"][receipt_2]["role"], "reader")
+            self.assertEqual(st["mix_assignments"][receipt_2]["work_package_id"], "WP-REV-PANEL__nat-read")
+            self.assertFalse(st["mix_assignments"][receipt_2]["consumed"])
+
+            # First native spawn permitted once.
+            allow_1 = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "Agent",
+                "tool_use_id": "tu-panel-nat-1",
+                "_switchboard_host": "claude",
+                "tool_input": {
+                    "subagent_type": "economy-worker",
+                    "model": "opus",
+                    "effort": "high",
+                    "prompt": f"Review patch\n{skip_1}",
+                },
+            })
+            self.assertEqual(allow_1, {})
+            self.assertTrue(routing_gate._read_state(session_id)["mix_assignments"][receipt_1]["consumed"])
+            self.assertFalse(routing_gate._read_state(session_id)["mix_assignments"][receipt_2]["consumed"])
+
+            # Second native spawn with its own line permitted once.
+            allow_2 = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_name": "Agent",
+                "tool_use_id": "tu-panel-nat-2",
+                "_switchboard_host": "claude",
+                "tool_input": {
+                    "subagent_type": "Explore",
+                    "prompt": f"Review patch\n{skip_2}",
+                },
+            })
+            self.assertEqual(allow_2, {})
+            self.assertTrue(routing_gate._read_state(session_id)["mix_assignments"][receipt_2]["consumed"])
+
+            # Reusing either receipt is denied.
+            for idx, (tu, role_name, model_arg, eff_arg, line, expect_consumed_msg) in enumerate((
+                ("tu-reuse-1", "economy-worker", "opus", "high", skip_1, False),
+                ("tu-reuse-2", "Explore", None, None, skip_2, True),
+            ), 1):
+                ti = {"subagent_type": role_name, "prompt": f"Replay {idx}\n{line}"}
+                if model_arg:
+                    ti["model"] = model_arg
+                if eff_arg:
+                    ti["effort"] = eff_arg
+                denied = routing_gate.pre_tool_use({
+                    "session_id": session_id,
+                    "tool_name": "Agent",
+                    "tool_use_id": tu,
+                    "_switchboard_host": "claude",
+                    "tool_input": ti,
+                })
+                self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+                if expect_consumed_msg:
+                    self.assertIn("already been consumed", denied["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def _post_panel_result(self, session_id: str, entries: list) -> None:
+        routing_gate.post_tool_use({
+            "session_id": session_id,
+            "tool_name": "mcp__agent_switchboard__route_agent_task",
+            "tool_input": {"target_agent": "antigravity", "task_kind": "review", "work_package_id": "WP-G8"},
+            "tool_response": json.dumps({
+                "status": "panel_running",
+                "work_package_id": "WP-G8",
+                "native_reviews_needed": entries,
+            }),
+        })
+
+    def test_review_panel_entry_with_empty_role_or_native_role_is_ignored(self) -> None:
+        session_id = "sess-gate-panel-empty"
+        good = "mix:" + "3" * 32
+        no_native = "mix:" + "4" * 32
+        unmapped = "mix:" + "5" * 32
+        self._post_panel_result(session_id, [
+            {"receipt": good, "role": "workhorse", "native_role": "economy-worker", "work_package_id": "WP-G8__a"},
+            {"receipt": no_native, "role": "workhorse", "native_role": "", "work_package_id": "WP-G8__b"},
+            {"receipt": unmapped, "role": "", "native_role": "no-such-agent-type", "work_package_id": "WP-G8__c"},
+        ])
+        assigned = routing_gate._read_state(session_id).get("mix_assignments", {})
+        self.assertIn(good, assigned)
+        self.assertNotIn(no_native, assigned)
+        self.assertNotIn(unmapped, assigned)
+
+    def test_review_panel_receipt_is_not_rearmed_after_eviction_or_consumption(self) -> None:
+        session_id = "sess-gate-panel-seen"
+        receipt = "mix:" + "6" * 32
+        entry = {"receipt": receipt, "role": "workhorse", "native_role": "economy-worker", "work_package_id": "WP-G8__d"}
+        self._post_panel_result(session_id, [entry])
+        self.assertIn(receipt, routing_gate._read_state(session_id)["mix_assignments"])
+        self.assertIn(receipt, routing_gate._read_state(session_id)["seen_mix_receipts"])
+
+        def evict(state: dict) -> None:
+            state["mix_assignments"].pop(receipt, None)
+
+        routing_gate._update_state(session_id, evict)
+        self._post_panel_result(session_id, [entry])
+        self.assertNotIn(receipt, routing_gate._read_state(session_id)["mix_assignments"])
+
+        other = "mix:" + "7" * 32
+        entry2 = dict(entry, receipt=other)
+        self._post_panel_result(session_id, [entry2])
+
+        def consume(state: dict) -> None:
+            state["mix_assignments"][other]["consumed"] = True
+
+        routing_gate._update_state(session_id, consume)
+        self._post_panel_result(session_id, [entry2])
+        self.assertTrue(routing_gate._read_state(session_id)["mix_assignments"][other]["consumed"])
 
 
 if __name__ == "__main__":

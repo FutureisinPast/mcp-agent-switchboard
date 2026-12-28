@@ -533,6 +533,7 @@ class NativeLabourPolicyTests(unittest.TestCase):
             for outcome, failure_kind, response_text, expected_shape, reason in cases:
                 with self.subTest(family=family, outcome=outcome, failure_kind=failure_kind), \
                      mock.patch.object(broker, "_MCP_CLIENT_NAME", client), \
+                     mock.patch.dict(os.environ, {"AGENT_BROKER_CALLER": ""}, clear=False), \
                      mock.patch.object(broker, "current_codex_role_model", return_value="live-reader"), \
                      mock.patch.object(broker.model_roles, "select_claude_roles", return_value={"reader": "live-haiku", "workhorse": "live-sonnet"}):
                     handoff = broker.native_handoff_for_flash_outcome(
@@ -588,20 +589,68 @@ class AsyncDecisionReconciliationTests(unittest.TestCase):
         # keeps this hermetic test from turning that platform quirk into a false
         # product failure.
         self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        # These tests exercise async reconciliation of two flagship targets, which needs
-        # Fable in the pipeline; since 2026-10-16 Fable is opt-in (Max-plan mode).
-        _fable_env = mock.patch.dict(os.environ, {"AGENT_BROKER_FABLE_MODE": "default"})
-        _fable_env.start()
-        self.addCleanup(_fable_env.stop)
         root = Path(self.tmpdir.name)
+        home_dir = root / "home"
+        broker_dir = root / "broker"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        broker_dir.mkdir(parents=True, exist_ok=True)
         self.paths = {
             "DB_PATH": root / "broker.db",
-            "BROKER_DIR": root / "broker",
-            "LOG_PATH": root / "broker" / "broker.log",
+            "BROKER_DIR": broker_dir,
+            "LOG_PATH": broker_dir / "broker.log",
         }
         self.stack = contextlib.ExitStack()
         for name, value in self.paths.items():
             self.stack.enter_context(mock.patch.object(broker, name, value))
+        self.stack.enter_context(mock.patch.object(Path, "home", return_value=home_dir))
+        # These tests exercise async reconciliation of two flagship targets, which needs
+        # Fable in the pipeline; since 2026-10-16 Fable is opt-in (Max-plan mode).
+        self.stack.enter_context(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "AGENT_BROKER_FABLE_MODE": "default",
+                    "AGENT_BROKER_DECISION_EVALUATOR_MODEL": "off",
+                    "AGENT_BROKER_HOME": str(broker_dir),
+                    "HOME": str(home_dir),
+                    "USERPROFILE": str(home_dir),
+                    "AGENT_BROKER_CALLER": "",
+                    "AGENT_BROKER_CHILD": "",
+                },
+                clear=False,
+            )
+        )
+        os.environ.pop("AGENT_BROKER_QUOTA_LATCH_MINUTES", None)
+        os.environ.pop("AGENT_BROKER_UNAVAILABLE_RECHECK_MINUTES", None)
+        self.stack.enter_context(mock.patch.object(broker, "_MCP_CLIENT_NAME", ""))
+        self.stack.enter_context(
+            mock.patch.dict(
+                broker._CODEX_ROLE_CACHE,
+                {"expires_at": 0.0, "roles": None},
+                clear=True,
+            )
+        )
+        self.stack.enter_context(
+            mock.patch.dict(broker._DECISION_EVALUATOR_REVIEWS, {}, clear=True)
+        )
+        # Pin role/model resolution so reconciliation never depends on the live CLI
+        # catalog or cached Codex roles (matching PromptBudgetTierTests / F7).
+        self.frontier_model = "gpt-6-astra"
+        pinned_roles = {
+            "frontier": {"id": self.frontier_model},
+            "workhorse": {"id": "gpt-6-sol"},
+            "reader": {"id": "gpt-6-luna"},
+        }
+        self.stack.enter_context(
+            mock.patch.object(broker, "current_codex_roles", return_value=pinned_roles)
+        )
+        self.stack.enter_context(
+            mock.patch.object(
+                broker,
+                "current_codex_role_model",
+                side_effect=lambda role="frontier": pinned_roles.get(role, pinned_roles["frontier"])["id"],
+            )
+        )
         broker._FLAGSHIP_AVAILABILITY_LATCHES.clear()
         broker.init_db()
 
@@ -626,7 +675,7 @@ class AsyncDecisionReconciliationTests(unittest.TestCase):
             "topic": "async-decision",
             "session_id": "session-async-1",
             "work_package_id": "WP-ASYNC",
-            "host": {"vendor": "codex", "model": "gpt-6-astra"},
+            "host": {"vendor": "codex", "model": self.frontier_model},
             "complexity": "architecture",
             "brief": self._brief(),
         }

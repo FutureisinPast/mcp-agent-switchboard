@@ -8,17 +8,22 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import shlex
+import subprocess
+import tempfile
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10 build interpreter: tomllib is 3.11+
     import tomli as tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import atomic_io
+import owner_rules
 import routing_gate
 
 BackupFn = Callable[[Path], None]
@@ -27,6 +32,13 @@ BLOCK_START_RE = re.compile(
     r"<!-- agent-switchboard:cost-routing:begin sha256=([0-9a-f]{64}) -->"
 )
 BLOCK_END = "<!-- agent-switchboard:cost-routing:end -->"
+OWNER_RULES_BUDGET = 6000
+OWNER_RULES_HEADER = (
+    "## Owner rules\n\nOwner rules take precedence over generic rules where they conflict. "
+    "Agents propose new rules with the `owner_rules` tool (op=propose); only the owner "
+    "confirms them, in their own terminal."
+)
+OWNER_RULES_MORE = "{count} more owner rules: run `agent-switchboard rules list`"
 LEGACY_HEADING_RE = re.compile(r"(?im)^(#{1,2})\s+cost-aware model routing\s*$")
 MANAGED_FILE_RE = re.compile(r"(?m)^# agent-switchboard:managed sha256=([0-9a-f]{64})\s*$")
 
@@ -68,6 +80,15 @@ CODE_GRAPH_RULE = (
     "project, `code_graph locate`/`find_text` can replace several broad sweeps. Skip it for small or "
     "familiar code. Its read ops do not use the direct-labour allowance. Results are locators, never "
     "answers: read cited lines; a miss, `confidence: low` or `stale: true` means a targeted grep."
+)
+
+DASHBOARD_MIX_RULE = (
+    "Dashboard mixes: when on, `route_agent_task` can return `assigned_native` (spawn the named "
+    "`native_role` using `native_model` as its model when carried and `flash_skip_line` on its own "
+    "prompt line, never resend to Hydrogen) or route labour/review to another vendor's model; "
+    "`consult_decision` draws the evaluator and final verdict from the dashboard and may return "
+    "`needs_native_consultation` for the chosen model. Pass `owner_named_model=true` only when "
+    "the owner named the model in chat."
 )
 
 KNOWN_HIERARCHY_BODY_CHECKSUMS = frozenset(
@@ -145,6 +166,33 @@ def _render_block(body: str) -> str:
         f"<!-- agent-switchboard:cost-routing:begin sha256={_sha(canonical)} -->\n"
         f"{canonical}{BLOCK_END}"
     )
+
+
+def render_owner_rules(rules: list[dict], host: str, max_chars: int = OWNER_RULES_BUDGET) -> str:
+    texts = []
+    for rule in owner_rules.select_rules(rules, host=host, project="global"):
+        text = rule["text"].replace("\r\n", "\n").replace("\r", "\n")
+        # A literal marker in a rule must not become an installer delimiter.
+        texts.append(text.replace("<!-- agent-switchboard:cost-routing:", "&lt;!-- agent-switchboard:cost-routing:"))
+    size = len(OWNER_RULES_HEADER) + sum(len(text) + 2 for text in texts)
+    omitted = 0
+    suffix = ""
+    while size + len(suffix) > max_chars:
+        if not texts:
+            raise ValueError("Owner rule budget is too small for the section header and overflow notice")
+        size -= len(texts.pop()) + 2
+        omitted += 1
+        suffix = "\n\n" + OWNER_RULES_MORE.format(count=omitted)
+    return "\n\n".join([OWNER_RULES_HEADER, *texts]) + suffix
+
+
+def _host_instruction_body(body: str, rules: list[dict], host: str) -> str:
+    budget = os.environ.get(f"AGENT_BROKER_OWNER_RULES_{host.upper()}_MAX_CHARS", str(OWNER_RULES_BUDGET))
+    try:
+        section = render_owner_rules(rules, host, int(budget))
+    except ValueError:
+        section = render_owner_rules(rules, host)
+    return section + "\n\n" + body
 
 
 def _block_parts(text: str) -> tuple[re.Match[str], int, str] | None:
@@ -324,37 +372,40 @@ def routing_rules_body(codex_roles: dict, claude_roles: dict) -> str:
 
 - Switchboard children: if your prompt begins with the [Switchboard child · depth 1] marker, or says you are a bounded flagship decision adviser or at consultation depth 1, or AGENT_BROKER_CHILD=1 is set, you are a delegated adviser/worker, not a brain: never spawn agents, never start consultations, never call Agent Switchboard tools; answer from the supplied request only.
 - The model selected for the main session is the brain. Never rewrite that user choice. The brain owns requirements, architecture, planning, decomposition, hard diagnosis, high-risk decisions, and final sign-off.
-- The owner has issued a STANDING REQUEST to delegate eligible labour: dispatching a bounded package to the Flash workhorse or to a managed native subagent is pre-authorized work, not an optional extra that needs fresh permission each turn.
-- DEFAULT WORKHORSE = the newest live Antigravity Gemini Flash High through Agent Switchboard. Both Codex and Claude use it first for bounded reading, search, extraction, summaries, drafting/writing, independent parallel read-only packages, and (once containment is enabled) light implementation and tests from an approved plan when isolated and low-risk. The default lane is `route_agent_task` with `target_agent="antigravity"`, `surface="cli"`, `target_model="gemini flash"`, `effort="high"`, a `work_package_id`, the correct `task_kind`, and `mode="plan"` or `mode="accept-edits"` plus the implementation envelope. It is roughly a tenth the cost of the same-vendor native workhorse and several times faster.
-- Only Codex and Claude brains use the newest live Antigravity Gemini Flash High through Agent Switchboard as the automatic default external labour lane. Gemini, Antigravity, and unknown hosts receive no automatic downward cost routing; their user-selected brain remains in place. Explicit routing and Gemini's upward Astra/Fable consultation through `consult_decision` remain available.
-- Flash is the default with OBJECTIVE EXCEPTIONS, not an unconditional rule. A Flash-eligible package must end in exactly one of: a Switchboard dispatch, the small direct allowance for non-mutating micro-work, or a native/brain lane carrying a stated `flash_skip` reason with evidence -- `host-tools:<tool-id>` (the package needs host-only MCP tools, skills, or an IDE session), `unshared-state:<evidence-id>` (it depends on session state Flash cannot see), `flash-failed:<broker-receipt>`, `flash-unavailable:<health-id>`, or `atomic-oversize:<plan-id>` (an indivisible package over five files or past the input preflight). "It felt easier to do myself" is not one of them. The gate enforces this: a native explorer/worker/economy-worker spawn or follow-up task is denied unless its prompt carries one line `flash_skip: <kind>:<evidence>` (flash-failed/flash-unavailable must cite a broker receipt from this session; host-tools may not name a standard tool such as bash or read), and only a spawn with a valid line earns gate relief. A spawn with no role or a flagship model is allowed only within 15 minutes after a consult_decision call.
-- Native cheap roles: a Codex brain uses the managed `explorer` (`{reader}`/low) and `worker` (`{workhorse}`/medium); a Claude brain uses managed `Explore` (`{claude_roles.get('reader') or 'haiku'}`) and `economy-worker` (`{claude_roles.get('workhorse') or 'sonnet'}`/medium). They are the package-specific preference/fallback for host-only tools, unshared state, or a non-creditable Flash result. Choose reader for quick_check/research/search and read-only extraction; choose workhorse for implementation, drafting/planning, tests, review, bug_hunt, sanity_check, and harder routine analysis. Resolve the live role from the semantic lane, never prompt guesses or a silent flagship. Record the package-specific fallback. The external Antigravity Flash lane is not a native child agent and never a frontier consultant or Astra/Fable decision consultant.
-- Decision flow for important architecture, compatibility or hard decisions: the brain drafts its own choice first (the brief's `proposed_choice`), then `consult_decision` runs Gemini 4 Argon High as a short evaluator, and Astra gives the final verdict. Claude and Gemini hosts get Astra through Switchboard; a Codex host below Astra receives `needs_native_consultation`, spawns its native Astra subagent (`{frontier}`) with the evaluator's review; pass its compact structured outcome to `consult_decision` as `native_consultation`. The Switchboard process cannot invoke a host-private child-agent API and must never replace this step with a nested same-vendor CLI call.
-- `consult_decision` maps `bounded`/`architecture`/`critical` to Astra effort `high`/`xhigh`/`max`. Fable (Claude chain `{claude_chain}`) joins Astra by default as a second final-verdict consultant for architecture, hard and critical decisions. It gets the Argon review, runs at `high` (`xhigh` when critical, never `max`) and must answer in under 250 words, because its output is billed at a premium. A Claude host spawns native Fable after the Argon review; `AGENT_BROKER_FABLE_MODE=on_request` (or `include_fable=false` for one call) turns it off; never substitute Opus for an unavailable Fable. The evaluator runs once per decision; `AGENT_BROKER_DECISION_EVALUATOR_MODEL` (default `gemini-4-argon-high`, `off` disables it) selects it.
-- No step-down: if the evaluator fails, continue to Astra with a handoff notice; if Astra is unavailable, return the evaluator's review with a handoff notice (Fable included unless disabled) -- never substitute Opus, an older frontier (gpt-5.6-sol) or Flash.
+- The owner has issued a STANDING REQUEST to delegate eligible labour: dispatching a bounded package to the Hydrogen workhorse or to a managed native subagent is pre-authorized work, not an optional extra that needs fresh permission each turn.
+- DEFAULT WORKHORSE = the newest live Antigravity Gemini Hydrogen through Agent Switchboard (effort="high" for normal packages and effort="xhigh" for heavy ones; newest Flash High is only the automatic fallback when no Hydrogen slug is live). The lane keeps historical "Flash" gate identifiers (`flash_skip`, `flash-failed`, `flash-unavailable`) while running Hydrogen. Both Codex and Claude use it first for bounded reading, search, extraction, summaries, drafting/writing, independent parallel read-only packages, and (once containment is enabled) light implementation and tests from an approved plan when isolated and low-risk. The default lane is `route_agent_task` with `target_agent="antigravity"`, `surface="cli"`, `target_model="hydrogen"`, `effort="high"` (or `effort="xhigh"` for heavy packages), a `work_package_id`, the correct `task_kind`, and `mode="plan"` or `mode="accept-edits"` plus the implementation envelope (`stage_repo=true` when tests must run).
+- Only Codex and Claude brains use the newest live Antigravity Gemini Hydrogen through Agent Switchboard as the automatic default external labour lane (Flash High only as automatic fallback). Gemini, Antigravity, and unknown hosts receive no automatic downward cost routing; their user-selected brain remains in place. Explicit routing and Gemini's upward Astra/Fable consultation through `consult_decision` remain available.
+- Mid-tier review, oversight, and escalation: `review` and `sanity_check` of workhorse output default to the newest live Gemini Neon at `xhigh` (`route_agent_task` with `target_agent="antigravity"`, `surface="cli"`, `target_model="neon"`, `effort="xhigh"`, `task_kind="review"`, `mode="plan"`), with the native workhorse (`worker`/`{workhorse}` or `economy-worker`) as fallback. Codex and Claude brains oversee and verify (actual diffs, test output, and scans); Sol/native workhorse is allowed only for host-only tools or unshared state (`flash_skip` reasons), after two Hydrogen failures on the same package, or for hard design.
+- Hydrogen is the default with OBJECTIVE EXCEPTIONS, not an unconditional rule. A workhorse-eligible package must end in exactly one of: a Switchboard dispatch, the small direct allowance for non-mutating micro-work, or a native/brain lane carrying a stated `flash_skip` reason with evidence -- `host-tools:<tool-id>` (the package needs host-only MCP tools, skills, or an IDE session), `unshared-state:<evidence-id>` (it depends on session state the external workhorse cannot see), `flash-failed:<broker-receipt>`, `flash-unavailable:<health-id>`, or `atomic-oversize:<plan-id>` (an indivisible package over five files or past the input preflight). "It felt easier to do myself" is not one of them. The gate enforces this: a native explorer/worker/economy-worker spawn or follow-up task is denied unless its prompt carries one line `flash_skip: <kind>:<evidence>` (flash-failed/flash-unavailable must cite a broker receipt from this session, with flash-failed requiring two Hydrogen failures on the same package; host-tools may not name a standard tool such as bash or read), and only a spawn with a valid line earns gate relief. A spawn with no role or a flagship model is allowed only within 15 minutes after a consult_decision call.
+- Native cheap roles: a Codex brain uses the managed `explorer` (`{reader}`/low) and `worker` (`{workhorse}`/medium); a Claude brain uses managed `Explore` (`{claude_roles.get('reader') or 'haiku'}`) and `economy-worker` (`{claude_roles.get('workhorse') or 'sonnet'}`/medium). Sol/native workhorse is allowed only for host-only tools or unshared state (`flash_skip` reasons), after two Hydrogen failures on the same package, or for hard design (and as the fallback from Neon `xhigh` for `review` and `sanity_check`). When that native exception or fallback applies, choose reader for quick_check/research/search and read-only extraction; choose workhorse for implementation, drafting/planning, tests, bug_hunt, and harder routine analysis (or as Neon fallback for `review`/`sanity_check`). Resolve the live role from the semantic lane, never prompt guesses or a silent flagship. Record the package-specific fallback. The external Antigravity Flash lane is not a native child agent and never a frontier consultant or Astra/Fable decision consultant.
+- Decision flow for important architecture, compatibility or hard decisions: the brain drafts its own choice first (the brief's `proposed_choice`), then `consult_decision` runs the newest live Gemini Neon Xhigh as evaluator for bounded decisions and the newest live Gemini Carbon High as evaluator for architecture/critical decisions (Carbon is expensive and is used only for decisions), and Astra gives the final verdict. Claude and Gemini hosts get Astra through Switchboard; a Codex host below Astra receives `needs_native_consultation`, spawns its native Astra subagent (`{frontier}`) with the evaluator's review; pass its compact structured outcome to `consult_decision` as `native_consultation`. The Switchboard process cannot invoke a host-private child-agent API and must never replace this step with a nested same-vendor CLI call.
+- Carbon and Astra are used only for decisions (never for routine labour, implementation, or review/sanity checks); `consult_decision` maps `bounded`/`architecture`/`critical` to Astra effort `high`/`xhigh`/`max`. Fable (Claude chain `{claude_chain}`) joins ONLY when the owner asks (`include_fable=true`; `AGENT_BROKER_FABLE_MODE=on_request`): when requested, it gets the evaluator review, runs at `high` (`xhigh` when critical, never `max`) and must answer in under 250 words, because its output is billed at a premium. When requested, a Claude host spawns native Fable after the evaluator review; never substitute Opus for an unavailable Fable. The evaluator runs once per decision; `AGENT_BROKER_DECISION_EVALUATOR_MODEL` (unset = newest live Neon Xhigh for bounded decisions and Carbon High for architecture/critical decisions; `off` disables it) selects it.
+- {DASHBOARD_MIX_RULE}
+- No step-down: if the evaluator fails, continue to Astra with a handoff notice; if Astra is unavailable, return the evaluator's review with a handoff notice (Fable only when requested) -- never substitute Opus, an older frontier (gpt-5.6-sol), or Hydrogen/Flash.
 - Flagship unavailability latches per (session, family, model), not globally: a credit/plan block (insufficient credits, payment required, plan does not include this model) latches until a recheck window passes (`AGENT_BROKER_UNAVAILABLE_RECHECK_MINUTES`, default 60 minutes), then the model is tried again. A quota/rate-limit block latches only until its stated reset time, or `AGENT_BROKER_QUOTA_LATCH_MINUTES` (default 30 minutes) if no reset time is given -- and either kind of latch is voided early the moment the signed-in account changes, so signing into a different account clears it immediately rather than waiting out the window.
 - `consult_decision`'s optional `retry_unavailable: bool` is a call-scoped bypass for "I switched accounts" or "I topped up": each eligible latched model is retried once: success clears its latch, another availability failure refreshes it, and models not attempted are left alone.
-- Direct frontier reviews, audits, and debates (not going through `consult_decision`) use `complexity` (`bounded`/`architecture`/`critical` -> `high`/`xhigh`/`max`) and `risk_flags` on `route_agent_task`; omitting `complexity` defaults to `xhigh`, and any risk flag (security, auth, payment, data_loss, migration, irreversible, destructive, hard_diagnosis) raises the effort to `max` regardless of the stated complexity.
+- Direct decision/risk audits and debates (not going through `consult_decision`; routine `review` and `sanity_check` default to Neon `xhigh`, while Carbon and Astra are only for decisions) use `complexity` (`bounded`/`architecture`/`critical` -> `high`/`xhigh`/`max`) and `risk_flags` on `route_agent_task`; omitting `complexity` defaults to `xhigh`, and any risk flag (security, auth, payment, data_loss, migration, irreversible, destructive, hard_diagnosis) raises the effort to `max` regardless of the stated complexity.
 - Every native or cross-vendor decision brief contains one decision, at most three questions, four options, eight evidence refs, 4,000 excerpt bytes, 12,000 total UTF-8 bytes, and about 3,000 tokens. Send summaries, precise excerpts, and immutable refs -- never full files, articles, logs, or chat histories.
 - Flagship availability and quota failures are session-scoped and isolated. Continue with available targets, never substitute Flash for flagship judgment, and include every returned `handoff_notices` item in the final response. Do not retry a latched provider in the same main session until its latch expires; the hook announces when the window has passed and the normal hierarchy applies again. If the user explicitly asks for a latched model, attempt it once (`retry_unavailable=true`) and report the real result - never say a model is unavailable without a fresh attempt in that turn.
-- Capability tier outranks model version: a newer Gemini Flash remains a non-authoritative labour workhorse and never becomes an Astra/Fable decision consultant; Gemini 4 Argon High is the advisory decision evaluator, never the final verdict.
-- Cross-vendor routing must enter through Agent Switchboard's MCP tools whenever Switchboard is registered. For Flash labour, the sender brain MUST call MCP `route_agent_task`; a request to use Flash "through CLI" means `surface="cli"` on that MCP call. The brain MUST NOT invoke `agy` in a shell or call `consult_antigravity` directly. Only the Switchboard backend may start `agy`; sender-side direct `agy` is prohibited.
-- The Antigravity in-app/extension surface is retired for Flash labour: always use `surface="cli"`, never `extension` or `app`. If the named model cannot be selected and runtime-attested, return `needs_model_selection`; never continue on the IDE's currently selected or a neighbouring model.
-- Every Flash call is exactly one bounded work package. Never hand Flash an entire autonomous plan or let it select/continue to another package. For implementation, the sender must provide `work_package_id`, 1-5 exact `allowed_files`, explicit `acceptance_criteria`, and any package-specific `forbidden_actions`; Switchboard rejects an incomplete envelope.
-- Every factual investigation sent to Flash MUST use `task_kind="research"` and include `research_questions` containing 1-3 exact questions. Repeat this mandatory coverage/depth contract in every request: answer the full declared scope, continue beyond the first match, do not return a surface summary, test a competing explanation when relevant, attach compact primary evidence to each answer, and return `NOT FOUND` with the searched boundary and remaining gaps when evidence is absent. Flash must block rather than infer; the brain independently verifies factual truth.
-- Flash implementation (`mode="accept-edits"`) and research packages run ASYNC by default: `route_agent_task` returns at once with `status` queued/running, `request_id`, `receipt`, and a `poll` hint while a detached worker runs the package (60-minute default cap; `timeout_seconds` is bounded to 240-10800; `async=false` forces the 240 s sync path, `quick_check`/`search` stay sync). Poll `request_result(request_id, wait_seconds=180)` until terminal; running shows elapsed seconds plus agy step count/last action, and a dead or overdue worker fails with the flash-failed/flash-unavailable handoff. The successful start earns one gate relief (never a second one for the same request_id); an accept-edits package whose write paths overlap a queued or running Flash package is refused.
-- A Switchboard-launched Gemini Flash session is the non-authoritative worker for exactly its assigned envelope, never the brain or router. It must not dispatch agents, reinterpret the whole plan, or continue to another package.
+- Capability tier outranks model version: the Gemini workhorse (Hydrogen or Flash fallback, any version or benchmark score) remains a non-authoritative labour workhorse and never becomes an Astra/Fable decision consultant; Gemini Neon Xhigh (bounded) and Gemini Carbon High (architecture/critical) are advisory decision evaluators, never the final verdict.
+- Cross-vendor routing must enter through Agent Switchboard's MCP tools whenever Switchboard is registered. For external workhorse labour, the sender brain MUST call MCP `route_agent_task`; a request to use it "through CLI" means `surface="cli"` on that MCP call. The brain MUST NOT invoke `agy` in a shell or call `consult_antigravity` directly. Only the Switchboard backend may start `agy`; sender-side direct `agy` is prohibited.
+- The Antigravity in-app/extension surface is retired for workhorse labour: always use `surface="cli"`, never `extension` or `app`. If the named model cannot be selected and runtime-attested, return `needs_model_selection`; never continue on the IDE's currently selected or a neighbouring model.
+- Every Flash call is exactly one bounded work package. Never hand an external workhorse an entire autonomous plan or let it select/continue to another package. For implementation, the sender must provide `work_package_id`, 1-5 exact `allowed_files`, explicit `acceptance_criteria`, and any package-specific `forbidden_actions`; Switchboard rejects an incomplete envelope.
+- Every factual investigation sent to the external workhorse MUST use `task_kind="research"` and include `research_questions` containing 1-3 exact questions. Repeat this mandatory coverage/depth contract in every request: answer the full declared scope, continue beyond the first match, do not return a surface summary, test a competing explanation when relevant, attach compact primary evidence to each answer, and return `NOT FOUND` with the searched boundary and remaining gaps when evidence is absent. The workhorse must block rather than infer; the brain independently verifies factual truth.
+- Workhorse implementation (`mode="accept-edits"` with `stage_repo=true` when tests must run) and research packages run ASYNC by default: `route_agent_task` returns at once with `status` queued/running, `request_id`, `receipt`, and a `poll` hint while a detached worker runs the package (60-minute default cap; `timeout_seconds` is bounded to 1800-10800; `async=false` forces the 240 s sync path, `quick_check`/`search` stay sync). Poll `request_result(request_id, wait_seconds=180)` until terminal; running shows elapsed seconds plus agy step count/last action, and a dead or overdue worker fails with the flash-failed/flash-unavailable handoff. The successful start earns one gate relief (never a second one for the same request_id); an accept-edits package whose write paths overlap a queued or running external workhorse package is refused.
+- A Switchboard-launched Gemini Hydrogen/Flash workhorse session is the non-authoritative worker for exactly its assigned envelope, never the brain or router. It must not dispatch agents, reinterpret the whole plan, or continue to another package.
 - Switchboard must invoke its internal `agy` backend with the mandatory `--output-format json --json-schema` contract. Missing/malformed fields, scope violations, contradictory completion, ambiguity, failed checks, or unsupported intentional/by-design claims are failures to escalate, not answers to accept.
-- Flash never receives `danger-full-access`, production SSH, live credentials, destructive operations, migrations, or live deployment. It may prepare bounded local changes and checks; the brain owns live deployment and approval.
-- If `agy` or Flash is missing, quota-limited, times out, mismatches the requested model, is blocked, or returns rejected/failed structured output, Switchboard returns Codex/Claude callers a structured handoff to the current native reader/workhorse with the work package, semantic lane, live role/model, and broker-backed `flash-unavailable` or `flash-failed` reason. Record it and review/rescope rejected, blocked, or failed work before delegation. Never auto-launch native work. Gemini, Antigravity, and unknown callers receive no automatic native handoff.
-- Flash and native workers may run concurrently only on independent stages/packages. Read-only packages may run in parallel; writes run serially unless their files and state transitions are demonstrably isolated. The brain reviews evidence and actual diffs. A Flash completion is never acceptance: before dispatching another package, the brain independently inspects cited primary lines, the actual diff, and check output. Unsupported claims that a defect is intentional/by design keep the investigation open.
-- Delegate when handoff is cheaper than direct work and verification is cheap: bulk reading/search/extraction/formatting and routine writing/light implementation/tests/scripts/reversible deployment from an approved plan go to Flash first, with the native reader/workhorse as the stated `flash_skip` fallback.
-- Plans are portable across vendors. Every package states `Lane | mechanism | exact resolved model/effort | deliverable | verification | escalation`, where Lane is semantic (`brain`, `reader`, or `workhorse`). At execution start, resolve the semantic lane to Flash or to the executing brain's current same-vendor native role and record the exact model/effort. Never follow an imported foreign-vendor labour model literally; re-resolve it for the current executor.
+- The external workhorse never receives `danger-full-access`, production SSH, live credentials, destructive operations, migrations, or live deployment. It may prepare bounded local changes and checks; the brain owns live deployment and approval.
+- If `agy` or Hydrogen/Flash is missing, quota-limited, times out, mismatches the requested model, is blocked, or returns rejected/failed structured output, Switchboard returns Codex/Claude callers a structured handoff to the current native reader/workhorse with the work package, semantic lane, live role/model, and broker-backed `flash-unavailable` or `flash-failed` reason. Record it and review/rescope rejected, blocked, or failed work before delegation. Never auto-launch native work. Gemini, Antigravity, and unknown callers receive no automatic native handoff.
+- External workhorse and native workers may run concurrently only on independent stages/packages. Read-only packages may run in parallel; writes run serially unless their files and state transitions are demonstrably isolated. The brain reviews evidence and actual diffs. A Flash completion is never acceptance: before dispatching another package, the brain independently inspects cited primary lines, the actual diff, and check output. Unsupported claims that a defect is intentional/by design keep the investigation open.
+- Delegate when handoff is cheaper than direct work and verification is cheap: bulk reading/search/extraction/formatting and routine writing/light implementation/tests/scripts/reversible deployment from an approved plan go to Hydrogen first (Flash High only as automatic fallback), with the native reader/workhorse as the stated `flash_skip` fallback.
+- Plans are portable across vendors. Every package states `Lane | mechanism | exact resolved model/effort | deliverable | verification | escalation`, where Lane is semantic (`brain`, `reader`, or `workhorse`). At execution start, resolve the semantic lane to Hydrogen (or Flash High fallback) or to the executing brain's current same-vendor native role and record the exact model/effort. Never follow an imported foreign-vendor labour model literally; re-resolve it for the current executor.
 - Keep ambiguous architecture, security/auth/payment/data-loss/migration work, irreversible actions, and approval with the brain. Workers stop on ambiguity, plan deviation, high-risk scope, or a failed fix; the brain diagnoses before redelegating a deterministic remainder.
 - A dirty worktree, same-session ownership, or deployment authority is not a blanket reason to keep reading, test execution, evidence gathering, documentation, or isolated mechanical edits on the brain. Retain only the specific overlapping write or high-risk state transition.
-- Brain overrides are package-specific and use exactly `override: brain - <WP-ID>: <specific reason>`. Bare/global overrides are invalid. The allowance is four direct labour calls per bounded block for non-mutating micro-work (no writes, no broad shell inspection, no delegation-sized evidence); after that, the installed `PreToolUse` gate denies the next eligible read/search/evidence/test/documentation/mechanical call until relief arrives. For a named investigation, register one override with up to 6 calls per override and at most 12 override calls per rolling hour per session, after which overrides are refused until the hour passes, so route labour to Flash; a pure ssh/scp/sftp/rsync command (alone, or inside one cmd /c wrapper with one input file) is not charged. Verification reads of cited lines from a delegated result do not count against the allowance. Relief comes from a verified Switchboard dispatch receipt, a managed native reader/workhorse package start, or a registered brain override using the gate-provided local `routing-override` command -- a failed, blocked, rejected, or unavailable dispatch earns no relief. Each relief opens only the next bounded block; completed planning delegation never disables implementation enforcement. Registered overrides must appear with the same reason in the final audit.
+- Brain overrides are package-specific and use exactly `override: brain - <WP-ID>: <specific reason>`. Bare/global overrides are invalid. The allowance is four direct labour calls per bounded block for non-mutating micro-work (no writes, no broad shell inspection, no delegation-sized evidence); after that, the installed `PreToolUse` gate denies the next eligible read/search/evidence/test/documentation/mechanical call until relief arrives. For a named investigation, register one override with up to 6 calls per override and at most 12 override calls per rolling hour per session, after which overrides are refused until the hour passes, so route labour to Hydrogen; a pure ssh/scp/sftp/rsync command (alone, or inside one cmd /c wrapper with one input file) is not charged. Verification reads of cited lines from a delegated result do not count against the allowance. Relief comes from a verified Switchboard dispatch receipt, a managed native reader/workhorse package start, or a registered brain override using the gate-provided local `routing-override` command -- a failed, blocked, rejected, or unavailable dispatch earns no relief. Each relief opens only the next bounded block; completed planning delegation never disables implementation enforcement. Registered overrides must appear with the same reason in the final audit.
 - Brain-context ingress is capped by default at roughly 1-2k tokens (8,000 characters). Before a verification response enters brain context, request an explicit field projection and output cap. Oversized MCP evidence is quarantined outside context with its query and location; do not pull the whole artifact back into context.
 - {CODE_GRAPH_RULE}
+- Project Atlas: at the first touch of a project in a session, call `project_map op=brief` once; before editing or re-deciding, use `relate` or `why` on the anchors; record every new project, issue, or idea with `project_map op=intake`; prefer `brief`/`search`/`why` over rereading long handoffs.
 - A claim is a decision premise when it being false would change the patch, risk classification, or release decision. The reader locates it; the brain adjudicates only the minimum primary evidence. Every brain-retained premise read states `premise | what changes if false | bounded primary evidence` before inspection. "Needs judgment" never justifies broad rereading.
 - Readers return file:line evidence and distinguish observed facts from interpretation. The brain reviews actual diffs and verification output. Reads may run in parallel; writes are serial unless files are demonstrably independent.
 - Background shell lifecycle is part of package completion: before claiming completion or returning, reconcile every Claude-managed background Bash/PowerShell/Monitor job started in that package by obtaining its terminal result or stopping it. Launching or detaching a job is never verification.
@@ -364,10 +415,11 @@ def routing_rules_body(codex_roles: dict, claude_roles: dict) -> str:
 
 | Work | Default lane | Mechanism | Fallback |
 |---|---|---|---|
-| Architecture, ambiguity, security/auth/payment/migration, irreversible ops, approval, hard diagnosis, flagship decision consult | brain | brain drafts, then `consult_decision`: Gemini 4 Argon High evaluator, then Astra and Fable final verdicts (Codex: native Astra; Claude: native Fable after the review; Fable at high, xhigh when critical, under 250 words) | -- |
-| Bounded read/search/extract/summarize; drafting; independent parallel read-only packages | workhorse = Flash High | `route_agent_task target_agent=antigravity surface=cli target_model="gemini flash" effort=high mode=plan work_package_id=...` | native reader (Explore/Haiku . explorer/Luna) with `flash_skip` |
-| Bounded implementation + tests from an approved plan (<=5 files) -- after containment | workhorse = Flash High | same + `mode=accept-edits package_root allowed_files acceptance_criteria [forbidden_actions verify_commands]` | native workhorse (economy-worker/Sonnet . worker/{workhorse}) with `flash_skip` |
-| Measurement/evidence (hashes, encoding, git state, process state) | broker probes | `run_evidence_probe` | Flash plan-mode -> economy-worker read-only envelope |
+| Architecture, ambiguity, security/auth/payment/migration, irreversible ops, approval, hard diagnosis, flagship decision consult | brain | brain drafts, then `consult_decision`: Neon Xhigh (bounded) / Carbon High (architecture/critical; Carbon and Astra for decisions only) evaluator, then Astra final verdict (Codex: native Astra); Fable only when asked (`include_fable=true`; high, xhigh when critical, under 250 words) | -- |
+| Bounded read/search/extract/summarize; drafting; independent parallel read-only packages | workhorse = Hydrogen (high; xhigh heavy) | `route_agent_task target_agent=antigravity surface=cli target_model=hydrogen effort=high mode=plan work_package_id=...` | native reader (Explore/Haiku . explorer/Luna) with `flash_skip` |
+| Bounded implementation + tests from an approved plan (<=5 files) -- after containment | workhorse = Hydrogen (high; xhigh heavy) | same + `mode=accept-edits package_root allowed_files acceptance_criteria [forbidden_actions verify_commands stage_repo=true when running tests]` | native workhorse (economy-worker/Sonnet . worker/{workhorse}) with `flash_skip` (`host-tools`, `unshared-state`, 2 Hydrogen failures, or hard design) |
+| Mid-tier review and sanity checks of workhorse output (`review`, `sanity_check`) | review/sanity_check = Neon (xhigh); Codex/Claude brains oversee (diffs, tests, scans) | `route_agent_task target_agent=antigravity surface=cli target_model=neon effort=xhigh task_kind=review mode=plan` | native workhorse (`worker`/`{workhorse}` or `economy-worker`; allowed only for `host-tools`/`unshared-state` `flash_skip`, after 2 Hydrogen failures, or hard design) |
+| Measurement/evidence (hashes, encoding, git state, process state) | broker probes | `run_evidence_probe` | Hydrogen plan-mode -> native reader/workhorse read-only envelope with `flash_skip` |
 | Host-only tools (session MCP tools, skills, IDE), session-bound state, atomic >5 files, oversize input | native | Agent/spawn_agent cheap role + `flash_skip` evidence | brain override |
 | Tiny non-mutating lookups (<= allowance per block) | brain-direct | Read/Grep/Glob | -- |
 """
@@ -477,21 +529,95 @@ def _merge_hook_event(data: dict, event: str, handler: dict, matcher: str | None
     hooks[event] = kept
 
 
-def _hook_prefix_argv(command_prefix: str) -> list[str]:
+_TEMP_BROKER_GUARD_ERROR = (
+    "ERROR: broker home is a temp folder but the host home is real; "
+    "refusing to write host files (test isolation guard); left untouched"
+)
+_TEMP_HOOK_GUARD_ERROR = "ERROR: hook command points into a temp folder; left untouched"
+
+
+def _temp_root() -> Path:
+    """Return the system temp directory (overridden in guard tests)."""
+    return Path(tempfile.gettempdir())
+
+
+def _resolved_normcase(path: Path | str) -> Path:
+    """Return a resolved, normcased absolute Path for safe cross-platform containment checks."""
+    raw = os.path.expanduser(os.fspath(path))
+    try:
+        resolved = Path(raw).resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.abspath(raw))
+    return Path(os.path.normcase(os.path.abspath(os.fspath(resolved))))
+
+
+def _is_in_temp_root(path: Path | str, temp_root: Path | None = None) -> bool:
+    """True when ``path`` resolves inside ``temp_root`` (or ``_temp_root()``)."""
+    root = _resolved_normcase(_temp_root() if temp_root is None else temp_root)
+    candidate = _resolved_normcase(path)
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _temp_broker_with_real_home(paths: HierarchyPaths) -> bool:
+    """True when ``paths.broker_home`` is in temp while ``paths.home`` is outside temp."""
+    temp_root = _temp_root()
+    return _is_in_temp_root(paths.broker_home, temp_root) and not _is_in_temp_root(
+        paths.home, temp_root
+    )
+
+
+def _has_path_component(token: str) -> bool:
+    """True when ``token`` specifies a filesystem path rather than a bare command name."""
+    return (
+        Path(token).is_absolute()
+        or "/" in token
+        or "\\" in token
+        or token.startswith("~")
+        or (len(token) >= 2 and token[1] == ":")
+    )
+
+
+def _hook_exe_in_temp_root(command_prefix: str | Sequence[str]) -> bool:
+    """True when the executable token of ``command_prefix`` resolves inside ``_temp_root()``."""
+    try:
+        argv = _hook_prefix_argv(command_prefix)
+    except ValueError:
+        return False
+    exe_token = argv[0].strip()
+    if not exe_token or not _has_path_component(exe_token):
+        return False
+    return _is_in_temp_root(exe_token)
+
+
+def _hook_prefix_argv(command_prefix: str | Sequence[str]) -> list[str]:
     """Split the installer-generated command prefix without consuming backslashes."""
-    parts = shlex.split(command_prefix, posix=False)
-    argv = [
-        part[1:-1]
-        if len(part) >= 2 and part[0] == part[-1] and part[0] in {'"', "'"}
-        else part
-        for part in parts
-    ]
+    if isinstance(command_prefix, (list, tuple)):
+        argv = [str(part) for part in command_prefix if str(part)]
+    else:
+        parts = shlex.split(command_prefix, posix=False)
+        argv = [
+            part[1:-1]
+            if len(part) >= 2 and part[0] == part[-1] and part[0] in {'"', "'"}
+            else part
+            for part in parts
+        ]
     if not argv:
         raise ValueError("routing hook command prefix is empty")
     return argv
 
 
-def _hook_handler(command_prefix: str, event: str, host: str) -> dict:
+def _format_command_prefix(command_prefix: str | Sequence[str]) -> str:
+    if isinstance(command_prefix, (list, tuple)):
+        argv = _hook_prefix_argv(command_prefix)
+        return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+    return command_prefix
+
+
+def _hook_handler(command_prefix: str | Sequence[str], event: str, host: str) -> dict:
     suffix = [event, "agent-switchboard", host]
     if host == "claude":
         # Claude Code executes a string command through its configured shell.
@@ -500,7 +626,7 @@ def _hook_handler(command_prefix: str, event: str, host: str) -> dict:
         return {"type": "command", "command": argv[0], "args": argv[1:] + suffix}
     return {
         "type": "command",
-        "command": f"{command_prefix} {' '.join(suffix)}",
+        "command": f"{_format_command_prefix(command_prefix)} {' '.join(suffix)}",
     }
 
 
@@ -630,11 +756,13 @@ def inspect_routing_hook_health(
 
 def update_hooks(
     path: Path,
-    command_prefix: str,
+    command_prefix: str | Sequence[str],
     host: str,
     backup: BackupFn,
     dry: bool = False,
 ) -> str:
+    if _hook_exe_in_temp_root(command_prefix) and not _is_in_temp_root(path):
+        return _TEMP_HOOK_GUARD_ERROR
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     try:
         data = json.loads(existing) if existing else {}
@@ -714,13 +842,16 @@ def refresh(
     paths: HierarchyPaths,
     codex_roles: dict,
     claude_roles: dict,
-    hook_command_prefix: str,
+    hook_command_prefix: str | Sequence[str],
     backup: BackupFn,
     dry: bool = False,
 ) -> dict[str, str]:
+    if _temp_broker_with_real_home(paths):
+        return {"Hierarchy": _TEMP_BROKER_GUARD_ERROR}
     try:
         with atomic_io.FileLock(paths.lock):
             body = routing_rules_body(codex_roles, claude_roles)
+            rules = owner_rules.list_rules(paths.broker_home, project="global")
             role_bodies = role_file_bodies(codex_roles, claude_roles)
             def write_codex_role(path: Path, body: str, role_name: str) -> str:
                 if not body:
@@ -737,11 +868,15 @@ def refresh(
                 )
 
             return {
-                "Codex global hierarchy": update_instruction_block(paths.codex_agents_md, body, backup, dry),
-                "Claude global hierarchy": update_instruction_block(paths.claude_md, body, backup, dry),
+                "Codex global hierarchy": update_instruction_block(
+                    paths.codex_agents_md, _host_instruction_body(body, rules, "codex"), backup, dry
+                ),
+                "Claude global hierarchy": update_instruction_block(
+                    paths.claude_md, _host_instruction_body(body, rules, "claude"), backup, dry
+                ),
                 "Gemini global hierarchy": update_instruction_block(
                     paths.gemini_md,
-                    body,
+                    _host_instruction_body(body, rules, "gemini"),
                     backup,
                     dry,
                     replace_legacy=_legacy_gemini_pine_persona,
@@ -759,6 +894,8 @@ def refresh(
 
 
 def uninstall(paths: HierarchyPaths, backup: BackupFn, dry: bool = False) -> dict[str, str]:
+    if _temp_broker_with_real_home(paths):
+        return {"Hierarchy": _TEMP_BROKER_GUARD_ERROR}
     try:
         with atomic_io.FileLock(paths.lock):
             return {

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -76,9 +77,40 @@ def _base_home() -> Path:
     return Path.home() / ".agent-broker"
 
 
-def _project_dir(project: str) -> Path:
+def _project_dir(project: str, home: str | Path | None = None) -> Path:
     validate_project_id(project)
-    return _base_home() / "projects" / project
+    base = _base_home() if home is None else Path(home).expanduser()
+    return base / "projects" / project
+
+
+def read_note_log(project: str, home: str | Path | None = None) -> bytes | None:
+    """Capture the complete records in the project note log at read time."""
+    try:
+        data = (_project_dir(project, home) / "notes.jsonl").read_bytes()
+    except FileNotFoundError:
+        return None
+    # A writer can still be appending the last record.
+    return data[:data.rfind(b"\n") + 1]
+
+
+def iter_note_records(data: bytes):
+    """Yield note additions and review records in their original log order."""
+    for line in data.split(b"\n"):
+        try:
+            event = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(event, dict) and event.get("type") in ("note", "status"):
+            yield event
+
+
+def note_origin(value: Any) -> str | None:
+    """Normalize the explicit record ID of an originating work-memory event."""
+    if isinstance(value, str) or type(value) is int:
+        key = str(value).strip()
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}", key):
+            return key
+    return None
 
 
 def _format_now(now: str | datetime | None = None) -> str:
@@ -260,6 +292,7 @@ def add_note(
     author: str | None = None,
     status: str = "pending",
     now: str | datetime | None = None,
+    origin_id: str | int | None = None,
 ) -> dict:
     validate_project_id(project)
     if kind not in NOTE_KINDS:
@@ -297,6 +330,11 @@ def add_note(
         "created_at": created_at,
         "status": status,
     }
+    if origin_id is not None:
+        origin = note_origin(origin_id)
+        if origin is None:
+            raise ValueError("origin_id must be a stable work-memory record ID")
+        note["origin_id"] = origin
 
     pdir = _project_dir(project)
     pdir.mkdir(parents=True, exist_ok=True)
@@ -351,6 +389,7 @@ def review_note(
     status_event = {
         "type": "status",
         "id": note_id,
+        "review_id": _generate_note_id(),
         "status": status,
         "by": clean_reviewer,
         "reason": clean_reason,
@@ -373,13 +412,12 @@ def list_notes(
     statuses: list[str] | set[str] | tuple[str, ...] | str | None = None,
 ) -> list[dict]:
     validate_project_id(project)
-    pdir = _project_dir(project)
-    notes_file = pdir / "notes.jsonl"
-    if not notes_file.is_file():
-        return []
-
     notes_by_id: dict[str, dict] = {}
     try:
+        pdir = _project_dir(project)
+        notes_file = pdir / "notes.jsonl"
+        if not notes_file.is_file():
+            return []
         with open(notes_file, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -408,6 +446,8 @@ def list_notes(
                         "created_at": event.get("created_at"),
                         "status": event.get("status", "pending"),
                     }
+                    if (origin := note_origin(event.get("origin_id"))) is not None:
+                        note_data["origin_id"] = origin
                     notes_by_id[nid] = note_data
                 elif etype == "status":
                     nid = event.get("id")
@@ -554,6 +594,83 @@ def _get_entry_field(entry: Any, field: str, default: Any = None) -> Any:
     return getattr(entry, field, default)
 
 
+def _truncate_word_boundary(text: str, max_chars: int = 220) -> str:
+    """Collapse whitespace and cut text on a word boundary to at most max_chars plus '...'."""
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    if clean[max_chars].isspace():
+        return clean[:max_chars].rstrip() + "..."
+    head = clean[:max_chars]
+    last_space = head.rfind(" ")
+    if last_space > 0:
+        return head[:last_space].rstrip() + "..."
+    return head.rstrip() + "..."
+
+
+def _verified_decisions_from_notes(
+    all_notes: list[dict],
+    *,
+    limit: int = 2,
+    max_chars: int = 220,
+) -> dict[str, Any]:
+    """Extract newest-first verified decisions and their IDs from note records."""
+    indexed = [
+        (idx, n)
+        for idx, n in enumerate(all_notes)
+        if isinstance(n, dict)
+        and n.get("status") == "verified"
+        and n.get("kind") == "decision"
+    ]
+    indexed.sort(
+        key=lambda pair: (
+            pair[1].get("created_at") if isinstance(pair[1].get("created_at"), str) else "",
+            pair[0],
+        ),
+        reverse=True,
+    )
+
+    note_ids: list[str] = []
+    items: list[str] = []
+    for _, n in indexed:
+        raw_text = n.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        body = _truncate_word_boundary(sanitize_text(raw_text), max_chars=max_chars)
+        if not body:
+            continue
+        nid = n.get("id")
+        if isinstance(nid, str) and nid:
+            note_ids.append(nid)
+        if len(items) < limit:
+            items.append(body)
+
+    note_ids.sort()
+    text = (
+        "Owner decisions: " + " ".join(f"{i}) {item}" for i, item in enumerate(items, 1))
+        if items
+        else ""
+    )
+    return {"note_ids": note_ids, "items": items, "text": text}
+
+
+def verified_decisions_summary(
+    project: str,
+    *,
+    limit: int = 2,
+    max_chars: int = 220,
+) -> dict[str, Any]:
+    """Fail-open reader returning verified decision summary and IDs for ``project``."""
+    empty: dict[str, Any] = {"note_ids": [], "items": [], "text": ""}
+    try:
+        if not isinstance(project, str) or not PROJECT_ID_REGEX.fullmatch(project):
+            return empty
+        all_notes = list_notes(project)
+        return _verified_decisions_from_notes(all_notes, limit=limit, max_chars=max_chars)
+    except Exception:
+        return empty
+
+
 def render_brief(
     project: str,
     entry: Any = None,
@@ -585,6 +702,15 @@ def render_brief(
     verified_notes = [n for n in all_notes if n.get("status") == "verified"]
     pending_notes = [n for n in all_notes if n.get("status") == "pending"]
 
+    decisions_summary = _verified_decisions_from_notes(all_notes)
+    decisions_addition = (
+        f" {decisions_summary['text']}" if decisions_summary["text"] else ""
+    )
+    if len(decisions_addition) > 480:
+        decisions_addition = ""
+    first_touch += decisions_addition
+    ft_cap = 700 + len(decisions_addition)
+
     # Filter verified notes of kind 'failed' or 'pitfall'
     avoid_candidates = [n for n in verified_notes if n.get("kind") in ("failed", "pitfall")]
     # Rank by: author == 'owner' first, kind 'failed' before 'pitfall', newest first
@@ -615,12 +741,12 @@ def render_brief(
         prefix = " Avoid: " if not accepted_lessons else " "
         addition = f"{prefix}{next_idx}) {item_body}"
 
-        if len(first_touch + addition) <= 700:
+        if len(first_touch + addition) <= ft_cap:
             first_touch += addition
             accepted_lessons.append(cand)
 
     brief_suffix = ("" if first_touch.rstrip().endswith(".") else ".") + f" Brief: project_brief op=get project={project}."
-    if len(first_touch + brief_suffix) <= 700:
+    if len(first_touch + brief_suffix) <= ft_cap:
         first_touch += brief_suffix
 
     # --- full markdown rendering ---
@@ -645,8 +771,17 @@ def render_brief(
     )
 
     # Owner decisions (verified decision notes)
-    decision_notes = [n for n in verified_notes if n.get("kind") == "decision"]
-    decision_notes.sort(key=lambda n: n.get("created_at") or "", reverse=True)
+    decision_pairs = [
+        (idx, n) for idx, n in enumerate(verified_notes) if n.get("kind") == "decision"
+    ]
+    decision_pairs.sort(
+        key=lambda pair: (
+            pair[1].get("created_at") if isinstance(pair[1].get("created_at"), str) else "",
+            pair[0],
+        ),
+        reverse=True,
+    )
+    decision_notes = [n for _, n in decision_pairs]
     decision_items = [f"- [{n['id']}] {sanitize_text(n['text'])}" for n in decision_notes]
 
     # Do not repeat (verified failed + pitfall, with applies_when and evidence)
@@ -730,12 +865,39 @@ def render_brief(
     return {"first_touch": first_touch, "full": full}
 
 
+def entry_signature(entry: Any) -> str | None:
+    """Short hash of the registry fields the brief renders; None when there is no entry."""
+    if entry is None:
+        return None
+    related = _get_entry_field(entry, "related") or []
+    payload = {
+        "aliases": [str(a) for a in (_get_entry_field(entry, "aliases") or [])],
+        "group": _get_entry_field(entry, "group") or None,
+        "related": [str(r) for r in related],
+        "start_here": _get_entry_field(entry, "start_here") or None,
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _registry_entry(project: str) -> Any:
+    """Current registry entry for ``project`` (None when unregistered or the registry is unreadable)."""
+    try:
+        import project_resolver
+
+        return project_resolver.load_registry().get(project)
+    except Exception:
+        return None
+
+
 def write_cache(
     project: str,
     entry: Any = None,
     now: str | datetime | None = None,
 ) -> dict:
     validate_project_id(project)
+    if entry is None:
+        entry = _registry_entry(project)
     brief = render_brief(project, entry=entry, now=now)
     built_at = _format_now(now)
     cache_data = {
@@ -743,6 +905,9 @@ def write_cache(
         "full": brief["full"],
         "built_at": built_at,
     }
+    sig = entry_signature(entry)
+    if sig is not None:
+        cache_data["entry_sig"] = sig
     pdir = _project_dir(project)
     pdir.mkdir(parents=True, exist_ok=True)
     brief_file = pdir / "brief.json"
@@ -751,39 +916,37 @@ def write_cache(
     return cache_data
 
 
-def read_cached_first_touch(project: str) -> str | None:
+def _read_cached_field(project: str, field: str) -> str | None:
+    """Cached brief text, or None when missing or built from older registry fields.
+
+    The cache carries a signature of the registry entry it was rendered from. When the project is
+    registered and the signature differs (aliases, group, related or start guide changed in
+    projects.json), the cache is stale and the caller rebuilds it.
+    """
     try:
         if not isinstance(project, str) or not PROJECT_ID_REGEX.fullmatch(project):
             return None
-        pdir = _project_dir(project)
-        brief_file = pdir / "brief.json"
+        brief_file = _project_dir(project) / "brief.json"
         if not brief_file.is_file():
             return None
         with open(brief_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            val = data.get("first_touch")
-            if isinstance(val, str):
-                return val
+        if not isinstance(data, dict):
+            return None
+        live = _registry_entry(project)
+        if live is not None and data.get("entry_sig") != entry_signature(live):
+            return None
+        val = data.get(field)
+        if isinstance(val, str):
+            return val
     except Exception:
         return None
     return None
+
+
+def read_cached_first_touch(project: str) -> str | None:
+    return _read_cached_field(project, "first_touch")
 
 
 def read_cached_full(project: str) -> str | None:
-    try:
-        if not isinstance(project, str) or not PROJECT_ID_REGEX.fullmatch(project):
-            return None
-        pdir = _project_dir(project)
-        brief_file = pdir / "brief.json"
-        if not brief_file.is_file():
-            return None
-        with open(brief_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            val = data.get("full")
-            if isinstance(val, str):
-                return val
-    except Exception:
-        return None
-    return None
+    return _read_cached_field(project, "full")

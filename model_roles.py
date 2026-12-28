@@ -25,6 +25,20 @@ CODEX_FAMILY_ROLES = {
     "sol": "workhorse",
     "luna": "reader",
 }
+# Tier labels only; role selection never picks these families by name.
+_CODEX_LABEL_ROLES = {"terra": "workhorse"}
+_CLAUDE_FAMILY_ROLES = {
+    "opus": "frontier",
+    "fable": "frontier",
+    "sonnet": "workhorse",
+    "haiku": "reader",
+}
+_GEMINI_FAMILY_ROLES = {
+    "carbon": "frontier",
+    "neon": "frontier",
+    "hydrogen": "workhorse",
+    "flash": "reader",
+}
 _CODEX_FAMILY_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-([a-z0-9-]+)$", re.IGNORECASE)
 
 CLAUDE_PEER_ALIASES = {"frontier": "best", "workhorse": "sonnet", "reader": "haiku"}
@@ -133,6 +147,22 @@ def _capability_tier(entry: dict) -> str:
     if any(word in text for word in WORKHORSE_KEYWORDS):
         return "workhorse"
     return "unknown"
+
+
+def family_tier(family: Any, entry: dict | None = None) -> str | None:
+    """Return 'frontier', 'workhorse', 'reader', or None for a model family."""
+    key = family.strip().lower() if isinstance(family, str) else ""
+    if key in CODEX_FAMILY_ROLES:
+        return CODEX_FAMILY_ROLES[key]
+    if key in _CLAUDE_FAMILY_ROLES:
+        return _CLAUDE_FAMILY_ROLES[key]
+    if key in _GEMINI_FAMILY_ROLES:
+        return _GEMINI_FAMILY_ROLES[key]
+    if isinstance(entry, dict):
+        tier = _capability_tier(entry)
+        if tier != "unknown":
+            return tier
+    return _CODEX_LABEL_ROLES.get(key)
 
 
 def _entry_id(entry: dict) -> str:

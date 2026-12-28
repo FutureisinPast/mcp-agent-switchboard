@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 function commandForBroker(brokerPath, pythonPath) {
@@ -20,7 +21,7 @@ function commandForBroker(brokerPath, pythonPath) {
 
 function resolveBrokerCommand(options = {}) {
   const existsSync = options.existsSync || fs.existsSync;
-  const homeDir = options.homeDir;
+  const homeDir = options.homeDir !== undefined ? options.homeDir : os.homedir();
   const pythonPath = String(options.pythonPath || 'python');
   const explicitPath = String(options.brokerPath || '').trim();
   const checkedPaths = [];
@@ -75,4 +76,19 @@ function buildBrokerInvocation(resolution, args = []) {
   };
 }
 
-module.exports = { buildBrokerInvocation, resolveBrokerCommand };
+function buildSwitchboardInvocation(resolution, args = []) {
+  if (!resolution || !resolution.ok) {
+    throw new Error((resolution && resolution.error) || 'Agent Switchboard launcher is unavailable.');
+  }
+  return {
+    command: resolution.command,
+    args: [...resolution.argsPrefix, ...args],
+  };
+}
+
+module.exports = {
+  buildBrokerInvocation,
+  buildSwitchboardInvocation,
+  commandForBroker,
+  resolveBrokerCommand,
+};

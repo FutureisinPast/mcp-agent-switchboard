@@ -5,7 +5,10 @@ import json
 import re
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 build interpreter: tomllib is 3.11+
+    import tomli as tomllib
 import unittest
 from pathlib import Path
 
@@ -291,10 +294,10 @@ class HierarchyInstallTests(unittest.TestCase):
         self.assertIn("consult_decision", hierarchy_lower)
         self.assertIn("fallback", hierarchy_lower)
         self.assertIn("capability tier outranks model version", hierarchy_lower)
-        self.assertIn("newer gemini flash remains a non-authoritative labour workhorse", hierarchy_lower)
+        self.assertIn("gemini workhorse (hydrogen or flash fallback, any version or benchmark score) remains a non-authoritative labour workhorse", hierarchy_lower)
         self.assertIn("never becomes an astra/fable decision consultant", hierarchy_lower)
         self.assertIn("spawns its native astra subagent", hierarchy_lower)
-        self.assertIn("gemini 4 argon high as a short evaluator", hierarchy_lower)
+        self.assertIn("newest live gemini neon xhigh as evaluator for bounded decisions and the newest live gemini carbon high as evaluator for architecture/critical decisions", hierarchy_lower)
         self.assertIn("pass its compact structured outcome to `consult_decision`", hierarchy_lower)
         self.assertIn("must never replace this step with a nested same-vendor cli call", hierarchy_lower)
         self.assertIn("receives `needs_native_consultation`", hierarchy_lower)  # evaluator now runs first
@@ -302,7 +305,7 @@ class HierarchyInstallTests(unittest.TestCase):
         self.assertIn("never substitute flash for flagship judgment", hierarchy_lower)
         self.assertIn("external antigravity flash lane", hierarchy_lower)
         self.assertIn("not a native child agent", hierarchy_lower)
-        self.assertIn("only codex and claude brains use the newest live antigravity gemini flash high", hierarchy_lower)
+        self.assertIn("only codex and claude brains use the newest live antigravity gemini hydrogen", hierarchy_lower)
         self.assertIn("gemini, antigravity, and unknown hosts receive no automatic downward cost routing", hierarchy_lower)
         self.assertIn("gemini's upward astra/fable consultation", hierarchy_lower)
         self.assertIn("bounded reading, search, extraction, summaries, drafting/writing", hierarchy_lower)
@@ -573,7 +576,7 @@ class HierarchyInstallTests(unittest.TestCase):
     def test_body_makes_flash_the_default_workhorse(self):
         body = hierarchy_install.routing_rules_body(CODEX_ROLES, CLAUDE_ROLES)
         self.assertIn("route_agent_task", body)
-        self.assertIn("gemini flash", body.lower())
+        self.assertIn("gemini hydrogen", body.lower())
         self.assertIn("surface", body.lower())
         self.assertIn("STANDING REQUEST", body)
         self.assertNotIn("Native-first routing order is mandatory", body)
@@ -822,6 +825,21 @@ class HierarchyInstallTests(unittest.TestCase):
         result = self.refresh()["Claude global hierarchy"]
         self.assertTrue(result.startswith("ERROR: managed routing block was edited"), result)
         self.assertEqual(self.paths.claude_md.read_text(encoding="utf-8"), tampered)
+
+    def test_dashboard_mix_rule_present_in_every_host_rendered_block(self):
+        rule_bullet = "- " + hierarchy_install.DASHBOARD_MIX_RULE
+        self.assertLess(len(hierarchy_install.DASHBOARD_MIX_RULE), 600)
+        self.assertNotIn("\n", hierarchy_install.DASHBOARD_MIX_RULE)
+        self.assertIn("assigned_native", hierarchy_install.DASHBOARD_MIX_RULE)
+        self.assertIn("native_model", hierarchy_install.DASHBOARD_MIX_RULE)
+        self.refresh()
+        for name, path in (
+            ("Codex", self.paths.codex_agents_md),
+            ("Claude", self.paths.claude_md),
+            ("Gemini", self.paths.gemini_md),
+        ):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(rule_bullet, text, f"Missing dashboard mix rule in {name} global hierarchy")
 
 
 if __name__ == "__main__":

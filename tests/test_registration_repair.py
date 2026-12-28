@@ -48,6 +48,14 @@ class RegistrationRepairTests(unittest.TestCase):
         self._patch("vscode_cli", lambda: None)
         self._patch("claude_desktop_installed", lambda: False)
 
+        # The "MZ" files below are not real programs. Starting one makes Windows show an
+        # "Unsupported 16-Bit Application" box, so no test here may launch a process.
+        no_launch = mock.patch.object(
+            setup.subprocess, "run", side_effect=OSError("tests must not start programs")
+        )
+        no_launch.start()
+        self.addCleanup(no_launch.stop)
+
     def _patch(self, name, value):
         original = getattr(setup, name)
         setattr(setup, name, value)

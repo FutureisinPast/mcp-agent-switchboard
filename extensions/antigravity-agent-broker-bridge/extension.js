@@ -1422,6 +1422,11 @@ function activate(context) {
   context.subscriptions.push(statusBar);
   updateStatus('$(check) Broker');
   context.subscriptions.push(vscode.commands.registerCommand('agentBrokerBridge.pollNow', pollOnce));
+  try {
+    require('./switchboard_panel').activate(context);
+  } catch (err) {
+    log(`switchboard panel activation failed: ${err && err.message ? err.message : err}`);
+  }
   context.subscriptions.push(vscode.commands.registerCommand('agentBrokerBridge.openOutput', () => output.show()));
   context.subscriptions.push(vscode.commands.registerCommand('agentBrokerBridge.startCompressedChat', startCompressedChat));
   context.subscriptions.push(vscode.commands.registerCommand('agentBrokerBridge.resumeModelSelection', async () => {
@@ -1438,6 +1443,11 @@ function activate(context) {
 }
 
 function deactivate() {
+  try {
+    require('./switchboard_panel').deactivate();
+  } catch (err) {
+    // ignore cleanup errors on shutdown
+  }
   if (timer) {
     clearInterval(timer);
   }

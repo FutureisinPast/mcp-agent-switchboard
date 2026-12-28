@@ -794,6 +794,62 @@ def _is_cache_artifact_path(rel: str) -> bool:
     return "__pycache__" in parents and parts[-1].lower().endswith(_CACHE_BYTECODE_SUFFIXES)
 
 
+def _detect_text_eol(data: bytes) -> str | None:
+    """Return 'crlf', 'lf', 'none', or 'mixed' for valid non-NUL UTF-8 bytes; None if binary/non-UTF-8."""
+    if b"\x00" in data:
+        return None
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    without_crlf = data.replace(b"\r\n", b"")
+    crlf_count = data.count(b"\r\n")
+    bare_lf_count = without_crlf.count(b"\n")
+    bare_cr_count = without_crlf.count(b"\r")
+    if bare_cr_count > 0 or (crlf_count > 0 and bare_lf_count > 0):
+        return "mixed"
+    if crlf_count > 0:
+        return "crlf"
+    if bare_lf_count > 0:
+        return "lf"
+    return "none"
+
+
+def _restore_staged_line_endings(staged: StagedPackage) -> None:
+    """Restore pure CRLF/LF line endings on modified declared write targets."""
+    for rel, real_path in staged.write_targets.items():
+        staged_path = staged.staged_path(rel)
+        if is_reparse_point(staged_path) or not staged_path.is_file():
+            continue
+        if is_reparse_point(real_path) or not real_path.is_file():
+            continue
+        if rel in staged.baseline:
+            if file_digest(staged_path) == staged.baseline[rel]:
+                continue
+            if file_digest(real_path) != staged.baseline[rel]:
+                continue
+        try:
+            orig_bytes = real_path.read_bytes()
+            staged_bytes = staged_path.read_bytes()
+        except OSError:
+            continue
+        if orig_bytes == staged_bytes:
+            continue
+        orig_eol = _detect_text_eol(orig_bytes)
+        staged_eol = _detect_text_eol(staged_bytes)
+        if orig_eol == "crlf" and staged_eol == "lf":
+            new_bytes = staged_bytes.replace(b"\n", b"\r\n")
+        elif orig_eol == "lf" and staged_eol == "crlf":
+            new_bytes = staged_bytes.replace(b"\r\n", b"\n")
+        else:
+            continue
+        if new_bytes != staged_bytes:
+            try:
+                staged_path.write_bytes(new_bytes)
+            except OSError:
+                continue
+
+
 def collect_changes(staged: StagedPackage) -> dict[str, Any]:
     """Diff the ENTIRE staging tree against the copy-time baseline.
 
@@ -807,6 +863,7 @@ def collect_changes(staged: StagedPackage) -> dict[str, Any]:
     packages. They are listed under ``ignored_cache`` rather than silently
     dropped, and a link planted among them is still refused.
     """
+    _restore_staged_line_endings(staged)
     present: dict[str, str] = {}
     ignored_cache: list[str] = []
     declared = set(staged.write_targets) | set(staged.create_targets)

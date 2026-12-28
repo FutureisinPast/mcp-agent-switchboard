@@ -25,18 +25,24 @@ registration in all four hosts and removes the bridge extension.
 from __future__ import annotations
 
 import filecmp
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+import cli_copies
 import hierarchy_install
 import model_roles
+import project_atlas_registry
+from atomic_io import FileLock, atomic_write_text
 from switchboard_version import BROKER_VERSION
 
 # Keep child probes from flashing a console window on Windows.
@@ -1288,23 +1294,47 @@ def uninstall_bridge(host_cli: str, dry: bool) -> str:
 
 
 # --- installer-managed hierarchy ------------------------------------------
+def _codex_models_data(codex: str) -> dict:
+    proc = subprocess.run(
+        [codex, "debug", "models"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=25,
+        check=False,
+        creationflags=WINDOWS_NO_WINDOW,
+    )
+    return json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout else {}
+
+
+def _common_codex_data() -> dict | None:
+    """Models every Codex app in use lists, or None when not applicable."""
+    if os.environ.get("AGENT_BROKER_MODEL_DISCOVERY") == "0":
+        return None
+    try:
+        hosts = cli_copies.codex_host_copies()
+        if not hosts:
+            return None
+
+        def fetch(path: str):
+            data = _codex_models_data(path)
+            return data.get("models") if isinstance(data, dict) else None
+
+        models = cli_copies.common_models(cli_copies.codex_copies(BROKER_HOME, hosts, fetch))
+    except Exception:  # noqa: BLE001
+        return None
+    return {"models": models} if models else None
+
+
 def _discover_hierarchy_roles() -> tuple[dict, dict]:
     codex_roles = {"frontier": None, "workhorse": None, "reader": None}
     codex = resolve_codex_path()
-    if codex:
+    common = _common_codex_data()
+    if codex or common:
         try:
-            proc = subprocess.run(
-                [codex, "debug", "models"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=25,
-                check=False,
-                creationflags=WINDOWS_NO_WINDOW,
-            )
-            data = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout else {}
+            data = common if common else _codex_models_data(codex)
             selected = model_roles.select_codex_roles(model_roles.seed_codex_frontier(data))
             codex_roles = {
                 "frontier": selected.frontier,
@@ -1342,6 +1372,167 @@ def uninstall_hierarchy(dry: bool = False) -> dict[str, str]:
     return hierarchy_install.uninstall(
         hierarchy_install.HierarchyPaths(HOME, BROKER_HOME), backup_file, dry
     )
+
+
+# --- Project Atlas Start Menu shortcuts -------------------------------------
+def _atlas_shortcut_folder() -> Path:
+    import ctypes
+
+    # CSIDL_PROGRAMS, current user and current location (including redirection).
+    programs = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 2, None, 0, programs) != 0:
+        raise OSError("Could not find the current user's Start Menu Programs folder")
+    return Path(programs.value) / "Agent Switchboard"
+
+
+def _valid_atlas_link_name(name: str) -> bool:
+    return (
+        name.endswith(" Project.lnk")
+        and not re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+        and not PureWindowsPath(name).is_reserved()
+    )
+
+
+def _atlas_shortcut_projects() -> dict[Path, str]:
+    registry = project_atlas_registry.load_registry()
+    projects = {}
+    names = set()
+    for project_id, entry in registry.items():
+        if not isinstance(entry, dict) or "atlas" not in entry:
+            continue
+        display = entry["atlas"]["display_name"].strip()
+        name = f"{display} Project.lnk"
+        if display in {".", ".."} or not _valid_atlas_link_name(name):
+            raise ValueError(f"Atlas display name cannot be used for a Windows shortcut: {display!r}")
+        if name.casefold() in names:
+            raise ValueError(f"More than one Atlas uses the shortcut name {name!r}")
+        names.add(name.casefold())
+        projects[Path(name)] = project_id
+    return projects
+
+
+def _write_atlas_link(path: Path, target: Path, arguments: str) -> None:
+    # The command is fixed. Windows paths and arguments pass as data, including
+    # spaces, quotes and Unicode, without PowerShell interpreting them.
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$shell = New-Object -ComObject WScript.Shell; "
+        "$link = $shell.CreateShortcut($env:SWITCHBOARD_LINK_PATH); "
+        "$link.TargetPath = $env:SWITCHBOARD_LINK_TARGET; "
+        "$link.Arguments = $env:SWITCHBOARD_LINK_ARGS; "
+        "$link.Save()"
+    )
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "SWITCHBOARD_LINK_PATH": str(path),
+             "SWITCHBOARD_LINK_TARGET": str(target), "SWITCHBOARD_LINK_ARGS": arguments},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+        check=True, timeout=15, creationflags=WINDOWS_NO_WINDOW,
+    )
+
+
+def _atlas_link_digest(path: Path) -> str | None:
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return ""  # An existing entry we do not own.
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _read_atlas_shortcut_manifest(path: Path) -> dict[Path, list[str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or any(
+        not _valid_atlas_link_name(name) or not isinstance(digests, list)
+        or not digests or not all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in digests)
+        for name, digests in data.items()
+    ):
+        raise ValueError("Invalid Atlas shortcut manifest")
+    return {Path(name): digests for name, digests in data.items()}
+
+
+def _save_atlas_shortcut_manifest(path: Path, owned: dict[Path, list[str]]) -> None:
+    atomic_write_text(path, json.dumps({name.name: digests for name, digests in owned.items()}, indent=2) + "\n")
+
+
+def sync_atlas_shortcuts(dry: bool, *, uninstall: bool = False) -> str:
+    if os.name != "nt":
+        return "skipped (Windows only)"
+    manifest = BROKER_HOME / "atlas-shortcuts.json"
+    try:
+        projects = {} if uninstall else _atlas_shortcut_projects()
+        if not projects and not manifest.exists():
+            return "none"
+        if dry:
+            count = len(_read_atlas_shortcut_manifest(manifest))
+            return f"would remove up to {count}" if uninstall else f"would sync {len(projects)}"
+
+        with FileLock(manifest.with_suffix(".lock")):
+            owned = _read_atlas_shortcut_manifest(manifest)
+            folder = _atlas_shortcut_folder()
+            if folder.exists() and folder.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError("The Agent Switchboard Start Menu folder is a reparse point")
+            removed = 0
+            for name in owned.keys() - projects.keys():
+                link = folder / name
+                if _atlas_link_digest(link) in owned[name]:
+                    link.unlink(missing_ok=True)
+                    removed += 1
+                del owned[name]
+
+            installed = 0
+            conflicts = []
+            if projects:
+                if FROZEN:
+                    target = frozen_broker_exe().absolute()
+                    prefix = []
+                else:
+                    target = Path(sys.executable).absolute()
+                    prefix = [str(SETUP_DIR / "agent_broker_entry.py")]
+                folder.mkdir(parents=True, exist_ok=True)
+                for name, project_id in projects.items():
+                    link = folder / name
+                    old_digest = _atlas_link_digest(link)
+                    if old_digest is not None and old_digest not in owned.get(name, []):
+                        conflicts.append(name.name)
+                        continue
+                    command = [*prefix, "atlas", "open"]
+                    if project_id.startswith("-"):
+                        command.append("--")
+                    args = subprocess.list2cmdline([*command, project_id])
+                    with tempfile.TemporaryDirectory(dir=folder) as staging:
+                        staged = Path(staging) / name
+                        _write_atlas_link(staged, target, args)
+                        new_digest = _atlas_link_digest(staged)
+                        if not new_digest:
+                            raise OSError("PowerShell did not create an Atlas shortcut")
+                        # Track both versions before publishing so cleanup works even
+                        # if setup is interrupted between the manifest and link writes.
+                        owned[name] = [old_digest, new_digest] if old_digest else [new_digest]
+                        _save_atlas_shortcut_manifest(manifest, owned)
+                        if _atlas_link_digest(link) != old_digest:
+                            conflicts.append(name.name)
+                            continue
+                        if old_digest is None:
+                            staged.rename(link)  # On Windows this refuses an existing destination.
+                        else:
+                            staged.replace(link)
+                        owned[name] = [new_digest]
+                        installed += 1
+            if owned:
+                _save_atlas_shortcut_manifest(manifest, owned)
+            else:
+                manifest.unlink(missing_ok=True)
+            if conflicts:
+                return "ERROR: shortcut name already in use: " + ", ".join(conflicts)
+            return f"removed {removed}" if uninstall else f"installed or updated {installed}, removed {removed}"
+    except subprocess.CalledProcessError as exc:
+        return f"ERROR creating Atlas shortcuts: {(exc.stderr or str(exc)).strip()}"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"ERROR managing Atlas shortcuts: {exc}"
 
 
 # --- high-level actions ----------------------------------------------------
@@ -1486,40 +1677,17 @@ def do_install(dry: bool, debug_port: bool) -> bool:
         "config.json": write_config(dry),
     })
     results.update(refresh_hierarchy(dry=dry))
-    # Antigravity automated in-app model selection (opt-in). The broker can auto-pick
-    # the model you ask for directly in Antigravity's panel, but that needs a LOCAL CDP
-    # debug port, which only exists if Antigravity is launched with --remote-debugging-port.
-    # `setup_debug_port` patches the launcher shortcut to do that. It is forced
-    # non-interactively by --debug-port; otherwise, when Antigravity is installed (we
-    # already detect it) and we're interactive, we offer it as a clear opt-in prompt.
-    want_debug = debug_port
-    if not want_debug and not dry and (antigravity_user_dir().exists() or antigravity_cli()):
-        try:
-            interactive = sys.stdin.isatty()
-        except Exception:  # noqa: BLE001
-            interactive = False
-        if interactive:
-            print()
-            print("  Antigravity detected. Enable AUTOMATED in-app model selection? (recommended)")
-            print("  - Lets the broker auto-pick the model you ask for (e.g. 'Gemini 3.5 Flash (High)')")
-            print("    right in Antigravity's panel, via a LOCAL debug port (127.0.0.1:9000).")
-            print("  - That port is an unauthenticated local debug surface; decline if you'd rather not.")
-            print("  - You can change this later with:  agent-switchboard install --debug-port")
-            try:
-                ans = input("  Enable automated Antigravity model selection? [Y/n] (Enter = yes): ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                ans = "n"
-            # Default is YES: anything other than an explicit decline enables it.
-            want_debug = ans not in ("n", "no", "2")
-    if want_debug:
+    shortcuts = results["Atlas shortcuts"] = sync_atlas_shortcuts(dry)
+    shortcuts_ok = not shortcuts.startswith("ERROR")
+    if debug_port:
         results["Antigravity debug port"] = setup_debug_port(dry)
     for k, v in results.items():
         print(f"  {k:<22} : {v}")
-    if not dry:
+    if not dry and shortcuts_ok:
         print("\n  Done. Restart the agents you use so they pick up the broker.")
-        if want_debug:
+        if debug_port:
             print("  For automated Antigravity selection, relaunch Antigravity from its shortcut (opens the debug port).")
-    return True
+    return shortcuts_ok
 
 
 def do_uninstall(dry: bool, remove_data: bool) -> bool:
@@ -1536,6 +1704,8 @@ def do_uninstall(dry: bool, remove_data: bool) -> bool:
         "VS Code bridge": uninstall_bridge("code", dry),
     }
     results.update(uninstall_hierarchy(dry=dry))
+    shortcuts = results["Atlas shortcuts"] = sync_atlas_shortcuts(dry, uninstall=True)
+    shortcuts_ok = not shortcuts.startswith("ERROR")
     # Roll back the durable self-contained exe copy (best effort; can't delete the
     # currently-running exe on Windows, so note that case).
     exe = frozen_broker_exe()
@@ -1555,7 +1725,9 @@ def do_uninstall(dry: bool, remove_data: bool) -> bool:
                     results["Broker exe"] = f"removed {exe}"
                 except Exception as ex:  # noqa: BLE001
                     results["Broker exe"] = f"ERROR: {ex}"
-    if remove_data and not dry:
+    if remove_data and not shortcuts_ok:
+        results["data"] = f"kept so Atlas shortcut cleanup can be retried ({BROKER_HOME})"
+    elif remove_data and not dry:
         moved = BROKER_HOME.with_name(".agent-broker-removed-" + time.strftime("%Y%m%d-%H%M%S"))
         try:
             shutil.move(str(BROKER_HOME), str(moved))
@@ -1571,7 +1743,7 @@ def do_uninstall(dry: bool, remove_data: bool) -> bool:
     info("Note: reopen Antigravity/VS Code so the removed bridge extension unloads.")
     info("To strip the Antigravity --remote-debugging-port flag, run uninstall-agent-broker.ps1")
     info("(it restores the patched shortcuts).")
-    return True
+    return shortcuts_ok
 
 
 def setup_debug_port(dry: bool) -> str:
@@ -1613,11 +1785,10 @@ def menu() -> int:
         print("  Agent Switchboard - setup")
         print("=" * 44)
         print("  1) Install / repair")
-        print("  2) Install + enable Antigravity debug port")
-        print("  3) Preview install (dry-run)")
-        print("  4) Uninstall (keep my data)")
-        print("  5) Uninstall + remove all data")
-        print("  6) Status (what's detected)")
+        print("  2) Preview install (dry-run)")
+        print("  3) Uninstall (keep my data)")
+        print("  4) Uninstall + remove all data")
+        print("  5) Status (what's detected)")
         print("  0) Quit")
         try:
             choice = input("\n  Choose: ").strip()
@@ -1626,17 +1797,15 @@ def menu() -> int:
         if choice == "1":
             do_install(dry=False, debug_port=False)
         elif choice == "2":
-            do_install(dry=False, debug_port=True)
-        elif choice == "3":
             do_install(dry=True, debug_port=False)
-        elif choice == "4":
+        elif choice == "3":
             do_uninstall(dry=False, remove_data=False)
-        elif choice == "5":
+        elif choice == "4":
             if input("  Type REMOVE to confirm deleting broker data: ").strip() == "REMOVE":
                 do_uninstall(dry=False, remove_data=True)
             else:
                 info("cancelled")
-        elif choice == "6":
+        elif choice == "5":
             do_status()
         elif choice == "0":
             return 0

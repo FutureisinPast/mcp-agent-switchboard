@@ -1,6 +1,7 @@
 """Tests for budgeted overrides and verification reads in routing_gate.py."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -16,25 +17,65 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import project_resolver  # noqa: E402
 import routing_gate  # noqa: E402
 
 
 class GateBudgetAndVerificationTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
-        self.state_dir = Path(self.tmp.name) / "routing-gate"
-        self.evidence_dir = Path(self.tmp.name) / "context-evidence"
-        self.db_path = Path(self.tmp.name) / "state.sqlite"
-        self.state_patch = mock.patch.object(routing_gate, "STATE_DIR", self.state_dir)
-        self.evidence_patch = mock.patch.object(routing_gate, "EVIDENCE_DIR", self.evidence_dir)
-        self.db_patch = mock.patch.object(routing_gate, "DB_PATH", self.db_path)
-        self.state_patch.start()
-        self.evidence_patch.start()
-        self.db_patch.start()
-        self.addCleanup(self.state_patch.stop)
-        self.addCleanup(self.evidence_patch.stop)
-        self.addCleanup(self.db_patch.stop)
+        root = Path(self.tmp.name)
+        self.broker_home = root / "broker-home"
+        self.user_home = root / "user-home"
+        self.broker_home.mkdir(parents=True, exist_ok=True)
+        self.user_home.mkdir(parents=True, exist_ok=True)
+        self.state_dir = root / "routing-gate"
+        self.evidence_dir = root / "context-evidence"
+        self.db_path = root / "state.sqlite"
+        project_resolver.clear_cache()
+        self.addCleanup(project_resolver.clear_cache)
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        for attr, value in (
+            ("STATE_DIR", self.state_dir),
+            ("EVIDENCE_DIR", self.evidence_dir),
+            ("DB_PATH", self.db_path),
+            ("BROKER_HOME", self.broker_home),
+            ("DIRECT_LABOUR_LIMIT", routing_gate.DIRECT_LABOUR_LIMIT_DEFAULT),
+            ("STATE_LOCK_TIMEOUT_SECONDS", max(float(routing_gate.STATE_LOCK_TIMEOUT_SECONDS), 20.0)),
+        ):
+            self.stack.enter_context(mock.patch.object(routing_gate, attr, value))
+        self.stack.enter_context(mock.patch.object(Path, "home", return_value=self.user_home))
+        self.stack.enter_context(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.user_home),
+                    "USERPROFILE": str(self.user_home),
+                    "AGENT_BROKER_HOME": str(self.broker_home),
+                    "AGENT_BROKER_CHILD": "",
+                    routing_gate.GATE_MODE_ENV: "enforce",
+                    routing_gate.AUDIT_MODE_ENV: "on-demand",
+                    routing_gate.NATIVE_FLASH_SKIP_ENV: "off",
+                    routing_gate.OVERRIDE_CAP_ENV: "off",
+                    "AGENT_BROKER_OVERRIDE_MAX_BUDGET": "12",
+                    "AGENT_BROKER_OVERRIDE_HOURLY_BUDGET": "12",
+                    "AGENT_BROKER_PROJECT_CONTEXT": "0",
+                    "AGENT_BROKER_PROJECT_NOTE_REMINDER": "0",
+                    "AGENT_BROKER_CODE_GRAPH_HOME": str(root / "code-graph-home"),
+                    "AGENT_BROKER_CODE_GRAPH_PROJECTS": str(root / "code-graph-projects.json"),
+                    "AGENT_BROKER_STATE_LOCK_TIMEOUT": "20",
+                },
+                clear=False,
+            )
+        )
+        for leaked_key in (
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "AGENT_BROKER_DIRECT_LABOUR_LIMIT",
+        ):
+            os.environ.pop(leaked_key, None)
 
     @staticmethod
     def pre_payload(session_id: str, tool_use_id: str, tool_name: str = "Read", tool_input: dict | None = None, host: str = "codex", **extra):

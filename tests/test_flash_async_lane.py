@@ -191,26 +191,51 @@ class TimeoutBoundTests(FlashAsyncBase):
     def test_bounds_and_default(self):
         bound = broker.bounded_flash_async_timeout
         self.assertEqual(bound(None), 3600)
-        self.assertEqual(bound(10), 240)
+        self.assertEqual(bound(10), 1800)
+        self.assertEqual(bound(300), 1800)
+        self.assertEqual(bound(3000), 3000)
         self.assertEqual(bound(99999), 10800)
         self.assertEqual(bound(7200), 7200)
         self.assertEqual(bound("not-a-number"), 3600)
         self.assertEqual(bound(0), 3600)
 
     def test_env_default_is_clamped_into_bounds(self):
-        self.assertGreaterEqual(broker.FLASH_ASYNC_DEFAULT_TIMEOUT_SECONDS, 240)
+        self.assertGreaterEqual(broker.FLASH_ASYNC_DEFAULT_TIMEOUT_SECONDS, 1800)
         self.assertLessEqual(broker.FLASH_ASYNC_DEFAULT_TIMEOUT_SECONDS, 10800)
         with mock.patch.object(broker, "FLASH_ASYNC_DEFAULT_TIMEOUT_SECONDS", 1800):
             self.assertEqual(broker.bounded_flash_async_timeout(None), 1800)
 
     def test_queue_stores_bounded_timeout_and_worker_passes_it_to_agy(self):
-        queued = broker.queue_flash_request(self.impl_args(timeout_seconds=50))
-        self.assertEqual(queued["timeout_seconds"], 240)
-        self.assertEqual(queued["async_worker"]["timeout_seconds"], 240)
+        queued = broker.queue_flash_request(self.impl_args(timeout_seconds=300))
+        self.assertEqual(queued["timeout_seconds"], 1800)
+        self.assertEqual(queued["timeout_raised_from"], 300)
+        self.assertEqual(queued["async_worker"]["timeout_seconds"], 1800)
+        self.assertIn("300", queued["note"])
+        self.assertIn("1800", queued["note"])
+        self.assertEqual(self.row(queued["request_id"])["timeout_seconds"], 1800)
+        _, agy = self.run_worker(queued["request_id"], package_id="WP-A")
+        self.assertEqual(agy.call_args.args[5], 1800)  # consult_antigravity_cli(timeout) positional
+
         queued2 = broker.queue_flash_request(self.impl_args(self.file_b, "WP-B", timeout_seconds=7200))
+        self.assertNotIn("timeout_raised_from", queued2)
         self.assertEqual(self.row(queued2["request_id"])["timeout_seconds"], 7200)
-        _, agy = self.run_worker(queued2["request_id"], package_id="WP-B")
-        self.assertEqual(agy.call_args.args[5], 7200)  # consult_antigravity_cli(timeout) positional
+        _, agy2 = self.run_worker(queued2["request_id"], package_id="WP-B")
+        self.assertEqual(agy2.call_args.args[5], 7200)
+
+    def test_unset_non_numeric_in_range_and_above_max_omit_raised_from(self):
+        cases = [
+            ("WP-UNSET", {}, 3600),
+            ("WP-BAD", {"timeout_seconds": "not-a-number"}, 3600),
+            ("WP-MIN", {"timeout_seconds": 1800}, 1800),
+            ("WP-MID", {"timeout_seconds": 3000}, 3000),
+            ("WP-MAX", {"timeout_seconds": 20000}, 10800),
+        ]
+        for idx, (wp, extra, expected) in enumerate(cases):
+            path = self.ws / f"f{idx}.py"
+            path.write_text("z = 1\n", encoding="utf-8")
+            queued = broker.queue_flash_request(self.impl_args(path, wp=wp, **extra))
+            self.assertEqual(queued["timeout_seconds"], expected)
+            self.assertNotIn("timeout_raised_from", queued)
 
 
 class QueueWorkerResultTests(FlashAsyncBase):
@@ -324,6 +349,71 @@ class QueueWorkerResultTests(FlashAsyncBase):
         self.assertEqual(result["route"], "antigravity_cli")
         self.popen.assert_not_called()
 
+    def test_explicit_async_false_with_timeout_60_queues_async_worker_with_1800_timeout(self):
+        args = self.impl_args(
+            target_agent="antigravity", surface="cli", timeout_seconds=60, max_response_chars=20000,
+            **{"async": False},
+        )
+        with mock.patch.object(broker, "resolve_model_request", return_value=dict(RESOLVED)), \
+             mock.patch.object(broker, "prompt_budget_notice", return_value=None), \
+             mock.patch.object(broker, "resolve_cli_model_and_effort", return_value=("gemini-3.7-flash-high", "high")), \
+             mock.patch.object(broker, "antigravity_model_for_effort", side_effect=lambda model, effort: model), \
+             mock.patch.object(broker, "get_inline_wait_seconds", return_value=0) as inline_wait, \
+             mock.patch.object(broker, "run_process") as run_proc:
+            result = broker.route_agent_task(args)
+        run_proc.assert_not_called()
+        inline_wait.assert_called_once_with(60)
+        self.popen.assert_called_once()
+        self.assertEqual(result["status"], "pending")
+        self.assertTrue(result["async"])
+        self.assertEqual(result["route"], "antigravity_cli")
+        self.assertEqual(result["surface"], "cli")
+        self.assertEqual(result["model_resolution"], {**RESOLVED, "prompt_budget": "standard"})
+        rid = result["request_id"]
+        self.assertEqual(result["id"], rid)
+        self.assertEqual(
+            result["poll"],
+            {"tool": "request_result", "request_id": rid, "wait_seconds": 180},
+        )
+        self.assertIn("never killed by the call window", result["note"])
+        stored = self.row(rid)
+        self.assertEqual(stored["timeout_seconds"], 1800)
+        self.assertEqual(stored["status"], "running")
+
+    def test_consult_timeout_message_sync_keeps_previous_text(self):
+        msg = broker.consult_timeout_message("Antigravity CLI", 60)
+        lines = msg.splitlines()
+        self.assertEqual(
+            lines[0],
+            "Antigravity CLI timed out after 60 seconds (synchronous MCP call limit).",
+        )
+        non_caller_lines = [line for line in lines if not line.startswith("Caller: ")]
+        self.assertEqual(
+            non_caller_lines,
+            [
+                "Antigravity CLI timed out after 60 seconds (synchronous MCP call limit).",
+                "The request reached the CLI, but it did not finish quickly enough for a synchronous MCP response.",
+                "Use a smaller/batched prompt for direct consults, or route the work asynchronously through the extension/inbox path.",
+            ],
+        )
+
+    def test_detached_worker_timeout_text_names_limit_and_omits_sync_mcp(self):
+        queued = broker.queue_flash_request(self.impl_args(timeout_seconds=300, max_response_chars=20000))
+        rid = queued["request_id"]
+        with mock.patch.object(broker, "discover_antigravity_cli", return_value="agy"), \
+             mock.patch.object(broker, "resolve_cli_model_and_effort", return_value=("gemini-3.7-flash-high", "high")), \
+             mock.patch.object(broker, "antigravity_model_for_effort", side_effect=lambda model, effort: model), \
+             mock.patch.object(broker, "load_config", return_value={"compact_task_contract": False}), \
+             mock.patch.object(broker, "run_process", return_value=(124, "", "")) as run_proc:
+            broker.run_flash_request_worker(rid)
+        self.assertEqual(run_proc.call_args.kwargs["timeout"], 1800)
+        final = broker.request_result(rid)
+        self.assertTrue(final["response"].startswith("Antigravity CLI timed out after 1800 seconds"))
+        self.assertIn("1800", final["response"])
+        self.assertIn("timeout_seconds", final["response"])
+        self.assertNotIn("synchronous", final["response"].lower())
+        self.assertNotIn("mcp call", final["response"].lower())
+
     def test_quick_check_stays_sync_by_default(self):
         args = {"project": str(self.ws), "prompt": "look", "target_agent": "antigravity", "surface": "cli",
                 "task_kind": "quick_check", "mode": "plan"}
@@ -400,6 +490,9 @@ class ProgressAndStaleTests(FlashAsyncBase):
         self.assertEqual(result["state"], "failed")
         final = broker.request_result(rid)
         self.assertTrue(final["response"].startswith("Antigravity CLI timed out after"))
+        self.assertIn("3600", final["response"])
+        self.assertNotIn("synchronous", final["response"].lower())
+        self.assertNotIn("mcp call", final["response"].lower())
         self.assertEqual(final["failure_kind"], "timeout_during_execution")
         self.assertEqual(final["native_handoff"]["flash_skip_reason"], f"flash-failed:broker:{rid}")
 

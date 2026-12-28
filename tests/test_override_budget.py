@@ -70,6 +70,17 @@ class TestOverrideBudget(unittest.TestCase):
         self.assertEqual(len(grants), 1)
         self.assertEqual(grants[0].get("budget"), 6)
 
+    def _consume_reads(self, session_id: str, prefix: str, count: int) -> None:
+        for i in range(count):
+            res = routing_gate.pre_tool_use({
+                "session_id": session_id,
+                "tool_use_id": f"{prefix}-{i}",
+                "tool_name": "Read",
+                "tool_input": {"path": f"src/{prefix}-{i}.py"},
+                "_switchboard_host": "codex",
+            })
+            self.assertEqual(res, {})
+
     def test_two_6_call_overrides_fit_third_refused_exits_nonzero_counters_unchanged(self):
         session_id = "s-two-fit-third-refused"
         # Consume 1 direct labour call first
@@ -83,7 +94,7 @@ class TestOverrideBudget(unittest.TestCase):
         state_init = routing_gate._read_state(session_id)
         self.assertEqual(state_init.get("direct_labour_since_relief"), 1)
 
-        # Override 1: 6 calls
+        # Override 1: 6 calls, use all 6
         buf1 = io.StringIO()
         with mock.patch("sys.stdout", buf1):
             code1 = routing_gate.routing_override_cli([
@@ -94,8 +105,9 @@ class TestOverrideBudget(unittest.TestCase):
             ])
         self.assertEqual(code1, 0)
         self.assertTrue(json.loads(buf1.getvalue())["registered"])
+        self._consume_reads(session_id, "r-one", 6)
 
-        # Override 2: 6 calls (total 12)
+        # Override 2: 6 calls, use all 6 (total 12 used in last hour)
         buf2 = io.StringIO()
         with mock.patch("sys.stdout", buf2):
             code2 = routing_gate.routing_override_cli([
@@ -106,21 +118,13 @@ class TestOverrideBudget(unittest.TestCase):
             ])
         self.assertEqual(code2, 0)
         self.assertTrue(json.loads(buf2.getvalue())["registered"])
+        self._consume_reads(session_id, "r-two", 6)
 
-        # Consume 3 direct labour calls under override 2
-        for i in range(3):
-            routing_gate.pre_tool_use({
-                "session_id": session_id,
-                "tool_use_id": f"r-during-{i}",
-                "tool_name": "Read",
-                "tool_input": {"path": f"src/{i}.py"},
-                "_switchboard_host": "codex",
-            })
         state_before_refused = routing_gate._read_state(session_id)
         direct_since_before = state_before_refused.get("direct_labour_since_relief")
         block_counts_before = dict(state_before_refused.get("direct_labour_block_counts", {}))
         relief_seq_before = state_before_refused.get("labour_relief_sequence")
-        self.assertEqual(direct_since_before, 3)
+        self.assertEqual(direct_since_before, 6)
 
         # Override 3: in the same hour -> must be refused!
         buf3 = io.StringIO()
@@ -153,7 +157,20 @@ class TestOverrideBudget(unittest.TestCase):
 
     def test_4_call_then_12_call_request_grants_4_then_6_then_refuses(self):
         session_id = "s-4-then-12-refuse"
-        # 1. 4-call request -> grants 4
+        # Unused granted budget does not consume hourly capacity
+        for idx in (1, 2):
+            buf_unused = io.StringIO()
+            with mock.patch("sys.stdout", buf_unused):
+                code_unused = routing_gate.routing_override_cli([
+                    "--session", session_id,
+                    "--package", f"WP-UNUSED-{idx}",
+                    "--reason", "valid override reason at least 12 chars",
+                    "--budget", "6",
+                ])
+            self.assertEqual(code_unused, 0)
+            self.assertTrue(json.loads(buf_unused.getvalue())["registered"])
+
+        # 1. 4-call request -> grants 4; consume 4 calls
         buf1 = io.StringIO()
         with mock.patch("sys.stdout", buf1):
             code1 = routing_gate.routing_override_cli([
@@ -166,8 +183,9 @@ class TestOverrideBudget(unittest.TestCase):
         data1 = json.loads(buf1.getvalue())
         self.assertTrue(data1["registered"])
         self.assertEqual(data1["budget"], 4)
+        self._consume_reads(session_id, "r-a", 4)
 
-        # 2. 12-call request -> clamped to 6, available is 8, grants 6
+        # 2. 12-call request -> clamped to 6, available is 8, grants 6; consume 6 calls
         buf2 = io.StringIO()
         with mock.patch("sys.stdout", buf2):
             code2 = routing_gate.routing_override_cli([
@@ -180,9 +198,10 @@ class TestOverrideBudget(unittest.TestCase):
         data2 = json.loads(buf2.getvalue())
         self.assertTrue(data2["registered"])
         self.assertEqual(data2["budget"], 6)
+        self._consume_reads(session_id, "r-b", 6)
 
         # Total used is 4 + 6 = 10. Remaining is 2.
-        # Another request for 12 calls grants min(6, 2) = 2.
+        # Another request for 12 calls grants min(6, 2) = 2; consume 2 calls.
         buf3 = io.StringIO()
         with mock.patch("sys.stdout", buf3):
             code3 = routing_gate.routing_override_cli([
@@ -195,6 +214,7 @@ class TestOverrideBudget(unittest.TestCase):
         data3 = json.loads(buf3.getvalue())
         self.assertTrue(data3["registered"])
         self.assertEqual(data3["budget"], 2)
+        self._consume_reads(session_id, "r-c", 2)
 
         # Now total used is 10 + 2 = 12. Remaining is 0. Next request refuses!
         buf4 = io.StringIO()
@@ -216,7 +236,9 @@ class TestOverrideBudget(unittest.TestCase):
 
         with mock.patch("time.time", return_value=start_time):
             routing_gate.register_brain_override(session_id, "WP-WIN-1", "valid override reason at least 12 chars", budget=6)
+            self._consume_reads(session_id, "r-win1", 6)
             routing_gate.register_brain_override(session_id, "WP-WIN-2", "valid override reason at least 12 chars", budget=6)
+            self._consume_reads(session_id, "r-win2", 6)
 
             buf_refused = io.StringIO()
             with mock.patch("sys.stdout", buf_refused):
@@ -249,7 +271,9 @@ class TestOverrideBudget(unittest.TestCase):
         session_id = "s-warn-cap"
         with mock.patch.dict(os.environ, {"AGENT_BROKER_OVERRIDE_CAP": "warn"}):
             routing_gate.register_brain_override(session_id, "WP-W1", "valid override reason at least 12 chars", budget=6)
+            self._consume_reads(session_id, "r-w1", 6)
             routing_gate.register_brain_override(session_id, "WP-W2", "valid override reason at least 12 chars", budget=6)
+            self._consume_reads(session_id, "r-w2", 6)
 
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):

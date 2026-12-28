@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from project_atlas_registry import code_graph_home, load_registry, registry_path
+
 VALID_OPS = {
     "locate",
     "expand",
@@ -59,16 +61,16 @@ class CodeGraphBridge:
         self._started_once: bool = False
         self._restart_times: list[float] = []
         self._next_id: int = 1
-        self._fingerprint: tuple[Any, Any] | None = None
+        self._fingerprint: tuple[Any, ...] | None = None
         self._pending: str | None = None
-        self._failed_fingerprint: tuple[Any, Any] | None = None
+        self._failed_fingerprint: tuple[Any, ...] | None = None
         self._handshake_timeout: float = 20.0
 
     @staticmethod
-    def _file_stamp(path: Path) -> tuple[int, int] | None:
+    def _file_stamp(path: Path) -> tuple[int, int, int] | None:
         try:
             st = path.stat()
-            return (st.st_mtime_ns, st.st_size)
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             return None
 
@@ -79,18 +81,11 @@ class CodeGraphBridge:
         except OSError:
             return None
 
-    def _current_fingerprint(self, home: Path, projects_path: Path) -> tuple[Any, Any]:
-        return (self._marker_bytes(home), self._file_stamp(projects_path))
+    def _current_fingerprint(self, home: Path, projects_path: Path) -> tuple[Any, ...]:
+        return (home, self._marker_bytes(home), projects_path, self._file_stamp(projects_path))
 
     def _resolve_paths(self) -> tuple[Path, Path, Path, Path]:
-        if self._home is not None:
-            home = Path(self._home)
-        else:
-            env_home = os.environ.get("AGENT_BROKER_CODE_GRAPH_HOME")
-            if env_home:
-                home = Path(env_home).expanduser()
-            else:
-                home = Path.home() / ".agent-broker" / "code-graph"
+        home = code_graph_home(self._home)
 
         if sys.platform == "win32":
             python_path = home / "venv" / "Scripts" / "python.exe"
@@ -108,7 +103,7 @@ class CodeGraphBridge:
                 candidate = home / "releases" / release / "gfy_adapter.py"
                 if candidate.exists():
                     adapter_path = candidate
-        projects_path = home / "projects.json"
+        projects_path = registry_path(self._home)
         return home, python_path, adapter_path, projects_path
 
     def _kill_child(self) -> None:
@@ -134,6 +129,7 @@ class CodeGraphBridge:
     def _start_process(
         self, python_path: Path, adapter_path: Path, projects_path: Path
     ) -> tuple[subprocess.Popen[str], queue.Queue[str | None], threading.Thread]:
+        load_registry(projects_path)
         cmd = [str(python_path), str(adapter_path), "--projects", str(projects_path)]
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,

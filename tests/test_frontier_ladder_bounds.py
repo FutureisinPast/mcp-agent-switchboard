@@ -351,6 +351,40 @@ class MCPEntryPointCapTests(_HomeRedirectedTestCase):
     caller-supplied prompt straight to a frontier model without ever going
     through route_agent_task's own cap -- each must be bounded too."""
 
+    frontier_model = "gpt-6-astra"
+
+    def setUp(self):
+        super().setUp()
+        # Keep role/model classification independent of the live CLI catalog and
+        # role cache (matching PromptBudgetTierTests).
+        pinned_roles = {
+            "frontier": {"id": self.frontier_model},
+            "workhorse": {"id": "gpt-6-sol"},
+            "reader": {"id": "gpt-6-luna"},
+        }
+        pinned_catalog = [
+            broker.model_entry(self.frontier_model, source="static"),
+            broker.model_entry("gpt-6-sol", source="static"),
+            broker.model_entry("gpt-6-luna", source="static"),
+            broker.model_entry("gpt-5.6-terra", source="static"),
+        ]
+        for patch in (
+            mock.patch.dict(
+                broker._CODEX_ROLE_CACHE,
+                {"expires_at": 0.0, "roles": None},
+                clear=True,
+            ),
+            mock.patch.object(broker, "current_codex_roles", return_value=pinned_roles),
+            mock.patch.object(
+                broker,
+                "current_codex_role_model",
+                side_effect=lambda role="frontier": pinned_roles.get(role, pinned_roles["frontier"])["id"],
+            ),
+            mock.patch.object(broker, "discover_codex_models", return_value=pinned_catalog),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def _big_prompt(self) -> str:
         return "x" * (broker.DECISION_PROVIDER_PROMPT_MAX_BYTES + 500)
 

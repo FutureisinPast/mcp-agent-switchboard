@@ -15,6 +15,7 @@ import pytest
 
 import agent_broker_mcp
 import code_graph_bridge
+import project_resolver
 from code_graph_bridge import CodeGraphBridge
 
 FAKE_ADAPTER_SCRIPT = """
@@ -37,9 +38,9 @@ for line in sys.stdin:
     if query == "__crash__":
         sys.exit(1)
     if query == "__slow__":
-        time.sleep(0.8)
+        time.sleep(1.2)
     if query == "__hang__":
-        time.sleep(2)
+        time.sleep(30)
         continue
     if query == "__non_json__":
         sys.stdout.write("NON_JSON_MALFORMED_LINE\\n")
@@ -71,6 +72,22 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps(resp) + "\\n")
     sys.stdout.flush()
 """
+
+
+@pytest.fixture(autouse=True)
+def _isolate_code_graph_env(monkeypatch: pytest.MonkeyPatch):
+    """Prevent leaked code-graph env vars, singleton bridges, or registry caches."""
+    for env_key in (
+        "AGENT_BROKER_CODE_GRAPH_HOME",
+        "AGENT_BROKER_CODE_GRAPH_PROJECTS",
+        "AGENT_BROKER_CODE_GRAPH_TIMEOUT",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    project_resolver.clear_cache()
+    code_graph_bridge.reset_bridge()
+    yield
+    code_graph_bridge.reset_bridge()
+    project_resolver.clear_cache()
 
 
 @pytest.fixture
@@ -140,13 +157,15 @@ def test_out_of_order_unrelated_id_lines_skipped(fake_code_graph_home: Path):
 
 
 def test_timeout_kills_and_next_call_restarts(fake_code_graph_home: Path):
-    bridge = CodeGraphBridge(home=fake_code_graph_home, timeout_override=0.15)
+    bridge = CodeGraphBridge(home=fake_code_graph_home, timeout_override=0.25)
     try:
         res1 = bridge.call({"op": "locate", "query": "__hang__"})
         assert res1["ok"] is False
         assert res1["error"] == "code_graph_timeout"
 
-        # Next call restarts the child process and succeeds
+        # Restore a generous default timeout before restarting the child process so
+        # full-suite CPU contention during Python startup cannot spuriously time out res2.
+        bridge._timeout_override = None
         res2 = bridge.call({"op": "locate", "query": "normal_after_timeout"})
         assert res2["ok"] is True
     finally:
@@ -454,15 +473,20 @@ def test_reload_waits_for_in_flight_call(fake_code_graph_home: Path):
             target=lambda: results.__setitem__("slow", bridge.call({"op": "locate", "query": "__slow__"}))
         )
         t1.start()
-        time.sleep(0.25)  # slow call is in flight inside the adapter
+        # Wait deterministically until t1 holds bridge._lock for the in-flight call
+        deadline = time.monotonic() + 5.0
+        while not bridge._lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert bridge._lock.locked()
+        time.sleep(0.05)  # allow request line to reach the sleeping child adapter
         _install_release(home, "bbb222", _release_script("rel_b"))
         _write_marker(home, "bbb222")
         t2 = threading.Thread(
             target=lambda: results.__setitem__("next", bridge.call({"op": "locate", "query": "x"}))
         )
         t2.start()
-        t1.join(10)
-        t2.join(10)
+        t1.join(15)
+        t2.join(15)
         assert results["slow"]["ok"] is True and results["slow"]["snapshot"] == "rel_a"
         assert results["next"]["ok"] is True and results["next"]["snapshot"] == "rel_b"
     finally:

@@ -8,9 +8,14 @@ DB_PATH/BROKER_DIR patches, mirroring tests/test_consult_child_guard.py.
 """
 from __future__ import annotations
 
+import gc
 import json
+import os
+import shutil
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +28,29 @@ import agent_broker_mcp as broker  # noqa: E402
 import routing_gate  # noqa: E402
 
 
+def _cleanup_temp_dir(tmp_dir: tempfile.TemporaryDirectory, *, attempts: int = 10) -> None:
+    """Remove a TemporaryDirectory with bounded retries for transient Windows locks."""
+    root = Path(tmp_dir.name)
+    last_exc: OSError | None = None
+    try:
+        for attempt in range(attempts):
+            if not root.exists():
+                return
+            try:
+                shutil.rmtree(root)
+                if not root.exists():
+                    return
+            except OSError as exc:
+                last_exc = exc
+                gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.02 * (attempt + 1))
+        if root.exists() and last_exc is not None:
+            raise last_exc
+    finally:
+        tmp_dir.cleanup()
+
+
 class _TempBrokerHomeTestCase(unittest.TestCase):
     """Every test that stores/retrieves shared context needs a real (but
     disposable) sqlite DB -- store_shared_context/retrieve_shared_context are
@@ -31,8 +59,31 @@ class _TempBrokerHomeTestCase(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(_cleanup_temp_dir, self._tmp)
+        self._opened_conns: list[sqlite3.Connection] = []
+        self.addCleanup(self._close_opened_conns)
+        real_db_connect = broker.db_connect
+
+        def _tracked_db_connect() -> sqlite3.Connection:
+            conn = real_db_connect()
+            self._opened_conns.append(conn)
+            return conn
+
+        db_conn_patch = mock.patch.object(broker, "db_connect", side_effect=_tracked_db_connect)
+        db_conn_patch.start()
+        self.addCleanup(db_conn_patch.stop)
         tmpdir = Path(self._tmp.name)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "AGENT_BROKER_HOME": str(tmpdir),
+                "AGENT_BROKER_CHILD": "",
+                "AGENT_BROKER_DECISION_EVALUATOR_MODEL": "off",
+                "AGENT_BROKER_FABLE_MODE": "on_request",
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         db_patch = mock.patch.object(broker, "DB_PATH", tmpdir / "state.sqlite")
         dir_patch = mock.patch.object(broker, "BROKER_DIR", tmpdir)
         db_patch.start()
@@ -40,6 +91,15 @@ class _TempBrokerHomeTestCase(unittest.TestCase):
         self.addCleanup(db_patch.stop)
         self.addCleanup(dir_patch.stop)
         broker.init_db()
+
+    def _close_opened_conns(self) -> None:
+        for conn in self._opened_conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._opened_conns.clear()
+        gc.collect()
 
 
 class ResponseEnvelopeBudgetTests(_TempBrokerHomeTestCase):
@@ -225,6 +285,23 @@ class EnvelopeHeaderGuaranteeTests(_TempBrokerHomeTestCase):
 
 
 class PromptBudgetTierTests(_TempBrokerHomeTestCase):
+    frontier_model = "gpt-6-astra"
+
+    def setUp(self):
+        super().setUp()
+        # Keep frontier classification independent of the live catalog and role cache.
+        roles_patch = mock.patch.object(
+            broker, "current_codex_roles",
+            return_value={"frontier": {"id": self.frontier_model}},
+        )
+        roles_patch.start()
+        self.addCleanup(roles_patch.stop)
+
+        # Exercise the byte caps independently of the optional tokenizer.
+        tokens_patch = mock.patch.object(broker, "estimate_tokens", return_value=1)
+        tokens_patch.start()
+        self.addCleanup(tokens_patch.stop)
+
     def test_standard_default_matches_existing_frontier_cap(self):
         tier, reason = broker._resolve_prompt_budget({})
         self.assertEqual(tier, "standard")
@@ -273,13 +350,13 @@ class PromptBudgetTierTests(_TempBrokerHomeTestCase):
     def test_route_agent_task_frontier_cap_standard_rejects_over_14000_bytes(self):
         big_prompt = "x" * (broker.DECISION_PROVIDER_PROMPT_MAX_BYTES + 500)
         with self.assertRaisesRegex(ValueError, "exceeds the provider budget") as ctx:
-            broker._enforce_frontier_prompt_cap("codex", "gpt-6-astra", big_prompt, {})
+            broker._enforce_frontier_prompt_cap("codex", self.frontier_model, big_prompt, {})
         self.assertIn("prompt_budget='extended'", str(ctx.exception))
 
     def test_route_agent_task_frontier_cap_extended_allows_up_to_42000_bytes(self):
         prompt = "x" * (broker.DECISION_PROVIDER_PROMPT_MAX_BYTES + 500)
         tier, reason = broker._enforce_frontier_prompt_cap(
-            "codex", "gpt-6-astra", prompt,
+            "codex", self.frontier_model, prompt,
             {"prompt_budget": "extended", "budget_reason": "bounded large diff review"},
         )
         self.assertEqual(tier, "extended")
@@ -289,12 +366,20 @@ class PromptBudgetTierTests(_TempBrokerHomeTestCase):
         big_prompt = "x" * (routing_gate.FLAGSHIP_PROMPT_EXTENDED_MAX_BYTES + 500)
         with self.assertRaisesRegex(ValueError, "exceeds the provider budget"):
             broker._enforce_frontier_prompt_cap(
-                "codex", "gpt-6-astra", big_prompt,
+                "codex", self.frontier_model, big_prompt,
                 {"prompt_budget": "extended", "budget_reason": "still bounded"},
             )
 
 
 class ConsultDecisionExtendedBudgetTests(_TempBrokerHomeTestCase):
+    def setUp(self):
+        super().setUp()
+        # Keep token estimation independent of optional tiktoken/cl100k_base availability
+        # so the deterministic ~4 chars/token fallback is used across environments.
+        enc_patch = mock.patch.object(broker, "_token_encoder", return_value=None)
+        enc_patch.start()
+        self.addCleanup(enc_patch.stop)
+
     def _small_brief(self) -> dict:
         return {"decision": "x" * 200}
 
@@ -375,17 +460,17 @@ class FlashNoLengthPressureTests(unittest.TestCase):
 
 
 class ResearchQuestionLengthErrorTests(unittest.TestCase):
-    def test_over_500_chars_names_item_length_and_limit(self):
+    def test_over_750_chars_names_item_length_and_limit(self):
         with self.assertRaisesRegex(
-            ValueError, r"research_questions item 1 is 501 characters; the limit is 500"
+            ValueError, r"research_questions item 1 is 751 characters; the limit is 750 \(target 500\)"
         ):
-            broker._bounded_research_questions(["x" * 501])
+            broker._bounded_research_questions(["x" * 751])
         with self.assertRaisesRegex(ValueError, "Split it into smaller"):
-            broker._bounded_research_questions(["x" * 501])
+            broker._bounded_research_questions(["x" * 751])
 
     def test_second_item_reports_its_own_index(self):
-        with self.assertRaisesRegex(ValueError, r"research_questions item 2 is 600 characters"):
-            broker._bounded_research_questions(["short question", "y" * 600])
+        with self.assertRaisesRegex(ValueError, r"research_questions item 2 is 751 characters"):
+            broker._bounded_research_questions(["short question", "y" * 751])
 
 
 if __name__ == "__main__":

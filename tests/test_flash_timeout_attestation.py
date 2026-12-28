@@ -84,6 +84,13 @@ class ClassifyFlashTimeoutTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "unavailable_pre_mutation")
         self.assertNotIn("timeout_evidence", result)
 
+    def test_timeout_header_matches_the_full_spaced_package_id(self):
+        transcript = self._transcript()
+        _write_lines(transcript, ["Package ID: Release QA  ", json.dumps({"toolAction": "read file"})])
+        launched_at = time.time()
+        self.assertIsNone(broker._find_flash_timeout_transcript("Release", launched_at))
+        self.assertEqual(broker._find_flash_timeout_transcript("Release QA", launched_at), transcript)
+
     def test_one_or_more_steps_is_timeout_during_execution_with_evidence(self):
         transcript = self._transcript()
         _write_lines(
@@ -389,9 +396,20 @@ class TranscriptModelAttestationTests(unittest.TestCase):
             broker.model_entry("gemini-3.6-flash-medium", "Gemini 3.6 Flash (Medium)"),
         ]
 
-    def _write_transcript(self, conversation_id: str, line: str) -> Path:
+    def _write_transcript(self, conversation_id: str, line: str, package_id: str = "WP-ATTEST") -> Path:
         transcript = self.home / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
-        _write_lines(transcript, [line])
+        prompt = "P" * 700 + f"\nPackage ID: {package_id}\nInspect the work package.\n"
+        if line.startswith(("The user changed setting", "changed setting")):
+            prompt += f"<USER_SETTINGS_CHANGE>\n{line}\n</USER_SETTINGS_CHANGE>"
+        _write_lines(transcript, [json.dumps({
+            "content": prompt,
+            "created_at": "2026-01-01T00:00:00Z",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "step_index": 0,
+            "truncated_fields": [],
+            "type": "USER_INPUT",
+        })])
         return transcript
 
     def test_match_maps_display_name_to_catalog_id(self):
@@ -485,6 +503,7 @@ class TranscriptModelAttestationTests(unittest.TestCase):
             self._write_transcript(
                 "conv-match",
                 "changed setting `Model Selection` from Gemini 3.5 Flash (High) to Gemini 3.6 Flash (High).",
+                package["package_id"],
             )
             outer = self._flash_output(package["package_id"], "conv-match")
             response = self._dispatch(package, json.dumps(outer), workspace)
@@ -499,7 +518,7 @@ class TranscriptModelAttestationTests(unittest.TestCase):
             package = broker.prepare_flash_work_package(
                 {"work_package_id": "WP-ATTEST-ABSENT"}, "quick_check", "Inspect it."
             )
-            self._write_transcript("conv-absent", "no model selection line here")
+            self._write_transcript("conv-absent", "no model selection line here", package["package_id"])
             outer = self._flash_output(package["package_id"], "conv-absent")
             response = self._dispatch(package, json.dumps(outer), workspace)
         normalized = json.loads(response)
@@ -516,6 +535,7 @@ class TranscriptModelAttestationTests(unittest.TestCase):
             self._write_transcript(
                 "conv-mismatch",
                 "changed setting `Model Selection` from Gemini 3.6 Flash (High) to Gemini 3.6 Flash (Medium).",
+                package["package_id"],
             )
             outer = self._flash_output(package["package_id"], "conv-mismatch")
             response = self._dispatch(package, json.dumps(outer), workspace)

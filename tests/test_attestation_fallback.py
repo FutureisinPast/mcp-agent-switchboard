@@ -30,7 +30,7 @@ OTHER_MODEL_DISPLAY = "Gemini 3.7 Pro (Low)"
 CRITERIA = ["Focused tests pass.", "No files outside the allowlist change."]
 
 
-def _catalog() -> list[dict]:
+def _catalog(*, allow_live: bool = True) -> list[dict]:
     return [
         broker.model_entry(MODEL, MODEL_DISPLAY),
         broker.model_entry(OTHER_MODEL, OTHER_MODEL_DISPLAY),
@@ -149,26 +149,28 @@ def _write_transcript_compact(agy_home: Path, conv_id: str, content: str) -> Pat
     return path
 
 
-def _selection_line(display: str = MODEL_DISPLAY) -> str:
-    # agy's real shape: its own USER_INPUT / USER_EXPLICIT settings record. The
-    # reader trusts only this record, never the same sentence inside file contents.
-    import json as _json
+def _selection_line(package_id: str, display: str | None = MODEL_DISPLAY) -> str:
+    prompt = "P" * 700 + f"\nPackage ID: {package_id}\nInspect the work package.\n"
+    if display is not None:
+        prompt += (
+            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` "
+            f"from None to {display}. No need to comment on this change\n</USER_SETTINGS_CHANGE>"
+        )
+    return json.dumps({
+        "content": prompt,
+        "created_at": "2026-01-01T00:00:00Z",
+        "source": "USER_EXPLICIT",
+        "status": "DONE",
+        "step_index": 0,
+        "truncated_fields": [],
+        "type": "USER_INPUT",
+    }) + "\n"
 
-    return _json.dumps(
-        {
-            "type": "USER_INPUT",
-            "source": "USER_EXPLICIT",
-            "step_index": 0,
-            "content": (
-                "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` "
-                f"from None to {display}. No need to comment on this change\n</USER_SETTINGS_CHANGE>"
-            ),
-        }
-    )
 
 
-def test_no_conversation_id_with_one_matching_transcript_attests_impl_and_read_only(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("backend_model", [None, MODEL])
+def test_no_conversation_id_with_one_match_refuses_write_but_supports_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend_model: str | None,
 ) -> None:
     agy_home = _patch_env(monkeypatch, tmp_path)
     ws, target = _setup_workspace(tmp_path)
@@ -181,23 +183,23 @@ def test_no_conversation_id_with_one_matching_transcript_attests_impl_and_read_o
         _write_transcript_full(
             agy_home,
             "conv-unique-impl",
-            _selection_line() + "\n" + json.dumps({"content": f"Package ID: {impl_pkg['package_id']}"}) + "\n",
+            _selection_line(impl_pkg["package_id"]),
         )
         outer = _outer_payload(
             impl_pkg,
+            model=backend_model,
             files_changed=[{"path": "src/worker.py", "change": "Updated value to 2."}],
         )
         return (0, json.dumps(outer), "")
 
     monkeypatch.setattr(broker, "run_process", fake_run_impl)
-    raw = broker.consult_antigravity_cli("p", "Update value.", "accept-edits", MODEL, "high", 60, impl_pkg)
-    envelope = json.loads(raw)
-    assert envelope["disposition"] == "accepted"
-    assert envelope["cli"]["attestation"] == "transcript"
-    assert envelope["cli"]["model"] == MODEL
-    assert envelope["cli"]["model_attested"] is True
-    assert envelope["cli"]["conversation_id"] == "conv-unique-impl"
-    assert target.read_text(encoding="utf-8") == "value = 2\n"
+    with mock.patch.object(broker, "_find_flash_transcript_by_package_with_diag") as finder, \
+         mock.patch.object(fm, "apply_changes") as apply:
+        raw = broker.consult_antigravity_cli("p", "Update value.", "accept-edits", MODEL, "high", 60, impl_pkg)
+    finder.assert_not_called()
+    apply.assert_not_called()
+    assert "conversation_id_missing" in raw
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
 
     ro_pkg = _ro_package(ws, target, "WP-FALLBACK-RO-1")
 
@@ -205,7 +207,7 @@ def test_no_conversation_id_with_one_matching_transcript_attests_impl_and_read_o
         _write_transcript_full(
             agy_home,
             "conv-unique-ro",
-            _selection_line() + "\n" + json.dumps({"content": f"Package ID: {ro_pkg['package_id']}"}) + "\n",
+            _selection_line(ro_pkg["package_id"]),
         )
         return (0, json.dumps(_outer_payload(ro_pkg)), "")
 
@@ -220,7 +222,7 @@ def test_no_conversation_id_with_one_matching_transcript_attests_impl_and_read_o
     assert env_ro["cli"]["conversation_id"] == "conv-unique-ro"
 
 
-def test_no_conversation_id_with_one_matching_transcript_conflict_rejects_before_write(
+def test_returned_conversation_transcript_conflict_rejects_before_write(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     agy_home = _patch_env(monkeypatch, tmp_path)
@@ -236,16 +238,19 @@ def test_no_conversation_id_with_one_matching_transcript_conflict_rejects_before
         _write_transcript_full(
             agy_home,
             "conv-wrong-model",
-            f"Package ID: {pkg['package_id']}\n{_selection_line(OTHER_MODEL_DISPLAY)}\n",
+            _selection_line(pkg["package_id"], OTHER_MODEL_DISPLAY),
         )
-        outer = _outer_payload(pkg, files_changed=[{"path": "src/worker.py", "change": "Edited."}])
+        outer = _outer_payload(
+            pkg, conversation_id="conv-wrong-model",
+            files_changed=[{"path": "src/worker.py", "change": "Edited."}],
+        )
         return (0, json.dumps(outer), "")
 
     monkeypatch.setattr(broker, "run_process", fake_run)
     resp = broker.consult_antigravity_cli("p", "Update.", "accept-edits", MODEL, "high", 60, pkg)
     apply_mock.assert_not_called()
     assert resp.startswith("Antigravity CLI structured-output validation failed:")
-    assert "backend attested" in resp
+    assert "model_conflict" in resp
     assert "NOTHING was written back" in resp
     assert target.read_text(encoding="utf-8") == "value = 1\n"
 
@@ -267,7 +272,7 @@ def test_no_conversation_id_with_two_matching_transcripts_rejects_impl_and_cavea
             _write_transcript_full(
                 agy_home,
                 conv,
-                f"Package ID: {pkg['package_id']}\n{_selection_line()}\n",
+                _selection_line(pkg["package_id"]),
             )
         outer = _outer_payload(pkg, files_changed=[{"path": "src/worker.py", "change": "Edited."}])
         return (0, json.dumps(outer), "")
@@ -287,7 +292,7 @@ def test_no_conversation_id_with_two_matching_transcripts_rejects_impl_and_cavea
             _write_transcript_full(
                 agy_home,
                 conv,
-                f"Package ID: {ro_pkg['package_id']}\n{_selection_line()}\n",
+                _selection_line(ro_pkg["package_id"]),
             )
         return (0, json.dumps(_outer_payload(ro_pkg)), "")
 
@@ -324,7 +329,7 @@ def test_no_conversation_id_with_no_transcript_rejects_impl_and_keeps_read_only_
         _write_transcript_full(
             agy_home,
             "conv-other",
-            f"Package ID: WP-DIFFERENT\n{_selection_line()}\n",
+            _selection_line("WP-DIFFERENT"),
         )
         outer = _outer_payload(pkg, files_changed=[{"path": "src/worker.py", "change": "Edited."}])
         return (0, json.dumps(outer), "")
@@ -377,7 +382,7 @@ def test_no_conversation_id_with_no_transcript_rejects_impl_and_keeps_read_only_
     ]
 
 
-def test_no_conversation_id_matched_transcript_without_model_line_rejects_impl_and_caveats_ro(
+def test_backend_model_cannot_replace_bound_selection_and_plan_reports_missing_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     agy_home = _patch_env(monkeypatch, tmp_path)
@@ -390,20 +395,23 @@ def test_no_conversation_id_matched_transcript_without_model_line_rejects_impl_a
 
     def fake_run_impl(_command, cwd, *_args, **_kwargs):
         (Path(cwd) / "src" / "worker.py").write_text("value = 5\n", encoding="utf-8")
-        _write_transcript_full(agy_home, "conv-no-model", f"Package ID: {pkg['package_id']}\n")
-        outer = _outer_payload(pkg, files_changed=[{"path": "src/worker.py", "change": "Edited."}])
+        _write_transcript_full(agy_home, "conv-no-model", _selection_line(pkg["package_id"], None))
+        outer = _outer_payload(
+            pkg, model=MODEL, conversation_id="conv-no-model",
+            files_changed=[{"path": "src/worker.py", "change": "Edited."}],
+        )
         return (0, json.dumps(outer), "")
 
     monkeypatch.setattr(broker, "run_process", fake_run_impl)
     resp = broker.consult_antigravity_cli("p", "Update.", "accept-edits", MODEL, "high", 60, pkg)
     apply_mock.assert_not_called()
-    assert "an unattested model is never accepted before a workspace write" in resp
+    assert "no_trusted_settings_record" in resp
     assert target.read_text(encoding="utf-8") == "value = 1\n"
 
     ro_pkg = _ro_package(ws, target, "WP-NO-MODEL-LINE-RO")
 
     def fake_run_ro(_command, _cwd, *_args, **_kwargs):
-        _write_transcript_full(agy_home, "conv-ro-no-model", f"Package ID: {ro_pkg['package_id']}\n")
+        _write_transcript_full(agy_home, "conv-ro-no-model", _selection_line(ro_pkg["package_id"], None))
         return (0, json.dumps(_outer_payload(ro_pkg)), "")
 
     monkeypatch.setattr(broker, "run_process", fake_run_ro)
@@ -424,7 +432,7 @@ def test_transcript_older_than_run_start_is_ignored(
     _write_transcript_full(
         agy_home,
         "conv-stale",
-        f"Package ID: {pkg['package_id']}\n{_selection_line()}\n",
+        _selection_line(pkg["package_id"]),
         mtime=stale_time,
     )
 
@@ -432,23 +440,25 @@ def test_transcript_older_than_run_start_is_ignored(
 
     def fake_run_only_stale(_command, cwd, *_args, **_kwargs):
         (Path(cwd) / "src" / "worker.py").write_text("value = 6\n", encoding="utf-8")
-        outer = _outer_payload(pkg, files_changed=[{"path": "src/worker.py", "change": "Edited."}])
+        outer = _outer_payload(
+            pkg, conversation_id="conv-stale",
+            files_changed=[{"path": "src/worker.py", "change": "Edited."}],
+        )
         return (0, json.dumps(outer), "")
 
     monkeypatch.setattr(broker, "run_process", fake_run_only_stale)
     with mock.patch.object(fm, "apply_changes", apply_mock):
         resp = broker.consult_antigravity_cli("p", "Update.", "accept-edits", MODEL, "high", 60, pkg)
     apply_mock.assert_not_called()
-    assert "an unattested model is never accepted before a workspace write" in resp
+    assert "transcript_not_found" in resp
     assert target.read_text(encoding="utf-8") == "value = 1\n"
 
-    # When one stale and one fresh transcript both contain the package id,
-    # ignoring the stale one leaves the single fresh transcript and attests cleanly.
+    # The returned conversation id identifies the fresh transcript directly.
     pkg2 = _impl_package(ws, target, "WP-STALE-PLUS-FRESH")
     _write_transcript_full(
         agy_home,
         "conv-stale-2",
-        f"Package ID: {pkg2['package_id']}\n{_selection_line(OTHER_MODEL_DISPLAY)}\n",
+        _selection_line(pkg2["package_id"], OTHER_MODEL_DISPLAY),
         mtime=time.time() - 5.0,
     )
 
@@ -457,9 +467,12 @@ def test_transcript_older_than_run_start_is_ignored(
         _write_transcript_full(
             agy_home,
             "conv-fresh",
-            f"Package ID: {pkg2['package_id']}\n{_selection_line()}\n",
+            _selection_line(pkg2["package_id"]),
         )
-        outer = _outer_payload(pkg2, files_changed=[{"path": "src/worker.py", "change": "Edited."}])
+        outer = _outer_payload(
+            pkg2, conversation_id="conv-fresh",
+            files_changed=[{"path": "src/worker.py", "change": "Edited."}],
+        )
         return (0, json.dumps(outer), "")
 
     monkeypatch.setattr(broker, "run_process", fake_run_with_fresh)
@@ -498,10 +511,12 @@ def test_scan_bounds_newest_50_files_and_last_512kb(
     assert broker._find_flash_transcript_by_package("WP-HEAD-ONLY", base_time) is None
 
     # File larger than 512 KB: id in last 512 KB matches, and model selection at start still attests.
+    legacy_record = json.loads(_selection_line("WP-PLACEHOLDER"))
+    legacy_record["content"] = legacy_record["content"].replace("Package ID: WP-PLACEHOLDER", "")
     _write_transcript_full(
         agy_home,
         "conv-large-valid",
-        _selection_line() + "\n" + padding + "\nWP-TAIL-MATCH\n",
+        json.dumps(legacy_record) + "\n" + padding + "\nWP-TAIL-MATCH\n",
         mtime=base_time + 61,
     )
     assert broker._find_flash_transcript_by_package("WP-TAIL-MATCH", base_time) == "conv-large-valid"
@@ -516,7 +531,7 @@ def test_normal_conversation_id_and_backend_model_paths_unchanged(
     monkeypatch.setattr(broker, "resolve_project", lambda _p=None: broker.ProjectInfo("p", str(ws)))
 
     finder_mock = mock.Mock(side_effect=AssertionError("fallback finder must not run"))
-    monkeypatch.setattr(broker, "_find_flash_transcript_by_package", finder_mock)
+    monkeypatch.setattr(broker, "_find_flash_transcript_by_package_with_diag", finder_mock)
 
     # 1. Normal conversation_id + model=None in plan mode without model selection line:
     #    must still yield attestation="none" and NO model_unattested caveat.
@@ -536,9 +551,8 @@ def test_normal_conversation_id_and_backend_model_paths_unchanged(
 
     # 2. Normal conversation_id + model=None in accept-edits with compact transcript selection line:
     impl_pkg = _impl_package(ws, target, "WP-NORMAL-CONV-IMPL")
-    _write_transcript_compact(agy_home, "conv-existing-impl", _selection_line() + "\n")
-
     def fake_run_impl(_command, cwd, *_args, **_kwargs):
+        _write_transcript_compact(agy_home, "conv-existing-impl", _selection_line(impl_pkg["package_id"]))
         (Path(cwd) / "src" / "worker.py").write_text("value = 10\n", encoding="utf-8")
         outer = _outer_payload(
             impl_pkg,
@@ -558,7 +572,7 @@ def test_normal_conversation_id_and_backend_model_paths_unchanged(
 
     # 3. Normal backend model present with conversation_id=None: unchanged backend attestation.
     attest_mock = mock.Mock(side_effect=AssertionError("transcript attestation must not run"))
-    monkeypatch.setattr(broker, "_attest_flash_model_from_transcript", attest_mock)
+    monkeypatch.setattr(broker, "_attest_flash_model_from_transcript_with_diag", attest_mock)
     ro_pkg2 = _ro_package(ws, target, "WP-NORMAL-BACKEND")
     monkeypatch.setattr(
         broker,

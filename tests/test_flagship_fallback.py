@@ -584,6 +584,12 @@ class ReconciliationIgnoresSuccessfulAdviceTextTests(unittest.TestCase):
         )
         env_patch.start()
         self.addCleanup(env_patch.stop)
+        # Pin the live Codex Astra like FlagshipFallbackTestCase does; otherwise the
+        # real Codex catalog (e.g. a newer gpt-6.2-astra) turns this host into a
+        # below-Astra host and consult_decision asks for a native consultation.
+        astra_patch = mock.patch.object(broker, "current_codex_role_model", return_value="gpt-6-astra")
+        astra_patch.start()
+        self.addCleanup(astra_patch.stop)
         broker._FLAGSHIP_AVAILABILITY_LATCHES.clear()
         broker.init_db()
 

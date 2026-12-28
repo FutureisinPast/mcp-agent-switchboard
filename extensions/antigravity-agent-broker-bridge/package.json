@@ -2,7 +2,7 @@
   "name": "antigravity-agent-broker-bridge",
   "displayName": "Agent Switchboard Bridge",
   "description": "Routes queued Agent Broker requests into Antigravity's in-app agent panel.",
-  "version": "1.0.57",
+  "version": "1.0.60",
   "publisher": "futureisinpast",
   "license": "PolyForm-Noncommercial-1.0.0",
   "engines": {
@@ -10,9 +10,29 @@
   },
   "main": "./extension.js",
   "activationEvents": [
-    "*"
+    "*",
+    "onView:switchboard.home",
+    "onCommand:switchboard.showMenu",
+    "onCommand:switchboard.openDashboard"
   ],
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "switchboard",
+          "title": "Switchboard",
+          "icon": "media/switchboard.svg"
+        }
+      ]
+    },
+    "views": {
+      "switchboard": [
+        {
+          "id": "switchboard.home",
+          "name": "Switchboard"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "agentBrokerBridge.pollNow",
@@ -29,8 +49,57 @@
       {
         "command": "agentBrokerBridge.resumeModelSelection",
         "title": "Agent Switchboard Bridge: Resume Model Selection Request"
+      },
+      {
+        "command": "switchboard.showMenu",
+        "title": "Switchboard"
+      },
+      {
+        "command": "switchboard.openDashboard",
+        "title": "Switchboard: Open settings dashboard",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "switchboard.openAtlas",
+        "title": "Switchboard: Open atlas"
+      },
+      {
+        "command": "switchboard.refreshAtlas",
+        "title": "Switchboard: Refresh atlas",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "switchboard.refreshView",
+        "title": "Switchboard: Refresh list",
+        "icon": "$(refresh)"
       }
     ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "switchboard.refreshView",
+          "when": "view == switchboard.home",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "switchboard.refreshAtlas",
+          "when": "viewItem == switchboardAtlas",
+          "group": "inline"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "switchboard.openAtlas",
+          "when": "false"
+        },
+        {
+          "command": "switchboard.refreshAtlas",
+          "when": "false"
+        }
+      ]
+    },
     "configuration": {
       "title": "Agent Switchboard Bridge",
       "properties": {

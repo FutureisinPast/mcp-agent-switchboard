@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import copy
 import errno
 import json
 import hashlib
@@ -31,19 +32,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import atomic_io
 import availability_reset
+import cli_copies
 import code_graph_bridge
 import flash_manifest
 import hierarchy_install
+import labour_mix
+import model_releases
 import model_roles
 import outbound_screen
+import owner_rules
+import owner_settings
+import project_map
 import routing_gate
+import run_ledger
+import same_vendor_native
 from switchboard_version import BROKER_VERSION
 
 
@@ -65,6 +74,17 @@ DB_TIMEOUT_SECONDS = 30
 WINDOWS_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def _soft_text_limit(
+    text: str, limit: int, label: str, warnings: list[str] | None, *, hint: str = ""
+) -> None:
+    length = len(text)
+    hard = limit + limit // 2
+    if length > hard:
+        raise ValueError(f"{label} is {length} characters; the limit is {hard} (target {limit})" + hint)
+    if length > limit and warnings is not None:
+        warnings.append(f"{label} is {length} characters, over the {limit} target; accepted (limit {hard})")
+
+
 def _env_int(name: str, default: int) -> int:
     """Parse an int env var, falling back to default instead of crashing on import."""
     raw = os.environ.get(name)
@@ -81,6 +101,10 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None or str(raw).strip() == "":
         return default
     return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _model_discovery_enabled() -> bool:
+    return _env_bool("AGENT_BROKER_MODEL_DISCOVERY", True)
 
 
 def _env_bool_value(value: Any, default: bool = False) -> bool:
@@ -108,7 +132,7 @@ CODEX_QUEUE_AUTORUN = _env_bool("AGENT_BROKER_CODEX_QUEUE_AUTORUN", True)
 # WP-SB10: Flash (agy) packages that can outlive the sync window run in a detached worker
 # with their own cap. Per-call timeout_seconds is bounded to [MIN, MAX]; the env sets the
 # default (60 minutes). Real implementation packages routinely exceed the 240 s sync cap.
-FLASH_ASYNC_MIN_TIMEOUT_SECONDS = 240
+FLASH_ASYNC_MIN_TIMEOUT_SECONDS = 1800
 FLASH_ASYNC_MAX_TIMEOUT_SECONDS = 10800
 FLASH_ASYNC_DEFAULT_TIMEOUT_SECONDS = max(
     FLASH_ASYNC_MIN_TIMEOUT_SECONDS,
@@ -123,6 +147,9 @@ CLAUDE_QUEUE_AUTORUN = _env_bool("AGENT_BROKER_CLAUDE_QUEUE_AUTORUN", True)
 DEFAULT_CONTEXT_BUDGET = _env_int("AGENT_BROKER_CONTEXT_BUDGET", 2400)
 SHARED_CONTEXT_THRESHOLD_CHARS = _env_int("AGENT_BROKER_CONTEXT_THRESHOLD_CHARS", 1200)
 SHARED_CONTEXT_INLINE_CHARS = _env_int("AGENT_BROKER_CONTEXT_INLINE_CHARS", 700)
+SHARED_CONTEXT_HARD_MAX_CHARS = max(
+    200_000, _env_int("AGENT_BROKER_SHARED_CONTEXT_MAX_CHARS", 5_000_000)
+)
 # A routed handoff prompt over this many tokens trips a token-economy nudge: the broker
 # stashes the full prompt as a context_ref and warns the caller to send a short
 # instruction + ref instead of inlining context the receiver can read itself.
@@ -148,6 +175,9 @@ DEFAULT_BRIDGE_CLAIM_MAX_AGE_SECONDS = _env_int("AGENT_BROKER_CLAIM_MAX_AGE_SECO
 COMPACT_JSON_RESULTS = _env_bool("AGENT_BROKER_COMPACT_JSON_RESULTS", True)
 _MCP_CLIENT_NAME = ""
 _DECISION_INTERNAL_TOKEN = object()
+_MIX_INTERNAL_TOKEN = object()
+_NO_INLINE_WAIT_TOKEN = object()
+REVIEW_PANEL_COMBINED_MAX_CHARS = 6_000
 
 SECRET_NAMES = {
     ".env",
@@ -269,8 +299,8 @@ DECISION_QUOTA_LATCH_DEFAULT_MINUTES = 30
 # evaluator pass reviews it, then the flagship (Astra) gives the final verdict.
 # Fable joins by default (high, critical xhigh, answer under 250 words, gets
 # the evaluator review) and include_fable=false skips it for one call.
-DECISION_EVALUATOR_DEFAULT_MODEL = "gemini-4-neon-high"
-DECISION_EVALUATOR_HEAVY_DEFAULT_MODEL = "gemini-4-neon-xhigh"
+DECISION_EVALUATOR_DEFAULT_MODEL = "gemini-4-neon-xhigh"
+DECISION_EVALUATOR_HEAVY_DEFAULT_MODEL = "gemini-4-carbon-high"
 # Background cap for the detached evaluator worker (never an inline MCP-call run).
 DECISION_EVALUATOR_DEFAULT_TIMEOUT_SECONDS = 1800
 DECISION_EVALUATOR_MIN_TIMEOUT_SECONDS = 240
@@ -507,16 +537,23 @@ STATIC_CLAUDE_MODELS = [
         # never to a bare CLI alias -- the installed Claude CLI's own alias table
         # can map a bare alias to a different concrete version than the one named
         # (this is exactly how "opus 5.5" used to silently run Opus 4.8).
-        "id": "claude-fable-5-1",
-        "display": "Claude Fable 5.1",
+        "id": "claude-fable-5-2",
+        "display": "Claude Fable 5.2",
         "aliases": [
-            "fable 5.1", "fable5.1", "claude fable 5.1", "claude-fable-5-1",
+            "fable 5.2", "fable5.2", "claude fable 5.2", "claude-fable-5-2",
         ],
     },
     {
         "id": "fable",
         "display": "Claude alias: fable (latest Fable available to the installed Claude CLI)",
         "aliases": ["claude fable", "fable"],
+    },
+    {
+        "id": "claude-opus-5-6",
+        "display": "Claude Opus 5.6",
+        "aliases": [
+            "opus 5.6", "opus5.6", "claude opus 5.6", "claude-opus-5-6",
+        ],
     },
     {
         "id": "claude-opus-5-5",
@@ -531,10 +568,10 @@ STATIC_CLAUDE_MODELS = [
         "aliases": ["claude opus", "opus"],
     },
     {
-        "id": "claude-sonnet-5",
-        "display": "Claude Sonnet 5",
+        "id": "claude-sonnet-5-6",
+        "display": "Claude Sonnet 5.6",
         "aliases": [
-            "sonnet 5", "sonnet5", "claude sonnet 5", "claude-sonnet-5",
+            "sonnet 5.6", "sonnet5.6", "claude sonnet 5.6", "claude-sonnet-5-6",
         ],
     },
     {
@@ -543,10 +580,10 @@ STATIC_CLAUDE_MODELS = [
         "aliases": ["claude sonnet", "sonnet"],
     },
     {
-        "id": "claude-haiku-4-5-20251001",
-        "display": "Claude Haiku 4.5",
+        "id": "claude-haiku-5-5",
+        "display": "Claude Haiku 5.5",
         "aliases": [
-            "haiku 4.5", "haiku4.5", "claude haiku 4.5", "claude-haiku-4-5-20251001",
+            "haiku 5.5", "haiku5.5", "claude haiku 5.5", "claude-haiku-5-5",
         ],
     },
     {
@@ -769,15 +806,16 @@ GENERIC_GROUND_RULES = [
 
 COST_AWARE_ROUTING_RULES = [
     "The model selected for the main session is the brain; never rewrite that user choice. It owns requirements, architecture, planning, hard diagnosis, risk decisions, and final signoff.",
-    "For important architecture, compatibility, or hard decisions, the brain drafts its own choice first, then consult_decision runs the newest live Gemini Neon (High for bounded, Xhigh for architecture/critical) as the advisory decision evaluator, never the final verdict, and Astra gives the final verdict: Claude and Gemini hosts get Astra through Switchboard; a Codex host below Astra spawns its native Astra subagent with the evaluator's review. Fable joins Astra by default as a second final-verdict consultant for architecture, hard and critical decisions; it runs at high (critical: xhigh, never max), receives the Neon review, and must answer under 250 words because its output is billed at a premium; AGENT_BROKER_FABLE_MODE=on_request turns it off or include_fable=false skips it for one call; never substitute Opus for an unavailable Fable. The Switchboard process must never replace this with a nested same-vendor CLI call.",
+    "For important architecture, compatibility, or hard decisions, the brain drafts its own choice first, then consult_decision runs the newest live Gemini Neon Xhigh for bounded decisions and the newest live Gemini Carbon High for architecture/critical decisions as the advisory decision evaluator, never the final verdict, and Astra gives the final verdict: Claude and Gemini hosts get Astra through Switchboard; a Codex host below Astra spawns its native Astra subagent with the evaluator's review. Fable joins ONLY when the owner asks (include_fable=true; AGENT_BROKER_FABLE_MODE=on_request); when requested, it runs at high (critical: xhigh, never max), receives the evaluator review, and must answer under 250 words because its output is billed at a premium; never substitute Opus for an unavailable Fable. Carbon is expensive and is used only for decisions. The Switchboard process must never replace this with a nested same-vendor CLI call.",
     "Pass a native Astra or native Fable result to consult_decision as native_consultation. If the evaluator fails, continue to Astra; if Astra is unavailable, the evaluator's review returns with a handoff notice -- never step down to a weaker model. Complexity maps Astra effort to high/xhigh/max.",
     "Decision briefs are hard-capped: one decision, at most three questions, four options, eight evidence refs, 4,000 excerpt bytes, 12,000 total UTF-8 bytes, and about 3,000 tokens. Send summaries, precise excerpts, and immutable refs -- never whole files, articles, logs, or chat histories.",
     "Flagship availability and quota failures are isolated. Continue with available targets, never substitute Flash for flagship judgment, and include every consult_decision handoff_notices item in the final response.",
-    "Capability tier outranks model version: the Gemini workhorse (Hydrogen or Flash, any version or benchmark score) remains a non-authoritative labour workhorse and never becomes an Astra/Fable decision consultant; the newest live Gemini Neon (High for bounded, Xhigh for architecture/critical) is the advisory decision evaluator, never the final verdict.",
-    "The owner has issued a STANDING REQUEST to delegate eligible labour: dispatching a bounded package to the Flash workhorse or to a managed native subagent is pre-authorized work, not an optional extra that needs fresh permission each turn.",
-    "For Codex and Claude brains, DEFAULT WORKHORSE = the newest live Antigravity Gemini Hydrogen High (gemini-4-hydrogen-high today; newest Flash High only as automatic fallback when no Hydrogen slug is live) through Agent Switchboard. The lane keeps its historical 'Flash' names (flash_skip, flash-failed, Flash package) and now runs Gemini Hydrogen. For a bounded package -- reading, search, extraction, summaries, drafting/writing, independent parallel read-only packages, and (once containment is enabled) light implementation and tests from an approved plan when isolated and low-risk -- the default lane is route_agent_task with target_agent=antigravity, surface=cli, target_model=hydrogen, effort=high (xhigh for heavier packages), a work_package_id, the correct task_kind, and mode=plan or mode=accept-edits with the implementation envelope.",
+    "Capability tier outranks model version: the Gemini workhorse (Hydrogen or Flash, any version or benchmark score) remains a non-authoritative labour workhorse and never becomes an Astra/Fable decision consultant; the advisory decision evaluator is the newest live Gemini Neon Xhigh for bounded decisions and the newest live Gemini Carbon High for architecture/critical decisions, never the final verdict.",
+    "The owner has issued a STANDING REQUEST to delegate eligible labour: dispatching a bounded package to the Hydrogen workhorse or to a managed native subagent is pre-authorized work, not an optional extra that needs fresh permission each turn.",
+    "For Codex and Claude brains, DEFAULT WORKHORSE = the newest live Antigravity Gemini Hydrogen High (newest Flash High only as automatic fallback when no Hydrogen slug is live) through Agent Switchboard. Use effort=high for normal packages and effort=xhigh for heavy ones. The lane keeps its historical 'Flash' names (flash_skip, flash-failed, Flash package) and now runs Gemini Hydrogen. For a bounded package -- reading, search, extraction, summaries, drafting/writing, independent parallel read-only packages, and (once containment is enabled) light implementation and tests from an approved plan when isolated and low-risk -- the default lane is route_agent_task with target_agent=antigravity, surface=cli, target_model=hydrogen, effort=high (xhigh for heavier packages), a work_package_id, the correct task_kind, and mode=plan or mode=accept-edits with the implementation envelope.",
+    "Mid-tier review and sanity checks of workhorse output use the newest live Gemini Neon at xhigh (route_agent_task with target_agent=antigravity, surface=cli, target_model=neon, effort=xhigh, task_kind=review, mode=plan). Codex and Claude brains oversee and verify (actual diffs, test output, and scans); Sol or Opus-class work is only for hard design or after two workhorse failures on the same package.",
     "Gemini, Antigravity, and unknown hosts receive no automatic downward cost routing. Their user-selected brain remains in place; explicit routing is still allowed, and Gemini upward flagship consultation through consult_decision is unchanged.",
-    "Flash is the default with OBJECTIVE EXCEPTIONS, not an unconditional rule. A Flash-eligible package must end in exactly one of: a Switchboard dispatch, the small direct allowance for non-mutating micro-work, or a native/brain lane carrying a stated flash_skip reason with evidence -- host-tools:<tool-id> (the package needs host-only MCP tools, skills, or an IDE session), unshared-state:<evidence-id> (it depends on session state Flash cannot see), flash-failed:<broker-receipt>, flash-unavailable:<health-id>, or atomic-oversize:<plan-id> (an indivisible package over five files or past the input preflight). 'It felt easier to do myself' is not one of them.",
+    "Hydrogen is the default workhorse (retaining the legacy 'Flash is the default with OBJECTIVE EXCEPTIONS' gate label, not an unconditional rule). A Flash-eligible package must end in exactly one of: a Switchboard dispatch, the small direct allowance for non-mutating micro-work, or a native/brain lane carrying a stated flash_skip reason with evidence -- host-tools:<tool-id> (the package needs host-only MCP tools, skills, or an IDE session), unshared-state:<evidence-id> (it depends on session state Flash cannot see), flash-failed:<broker-receipt>, flash-unavailable:<health-id>, or atomic-oversize:<plan-id> (an indivisible package over five files or past the input preflight). 'It felt easier to do myself' is not one of them.",
     "Native cheap roles (Codex explorer/worker; Claude Explore/economy-worker) remain the correct lane for package-specific native preference or Flash failure and for anything needing the host's own tools; they are the fallback, not the first choice. Record the concrete package-specific flash_skip reason. Flash is an external worker, never a native child agent, and never an Astra/Fable decision consultant.",
     "Cross-vendor routing must enter through Agent Switchboard's MCP tools whenever Switchboard is registered. For Flash labour, the sender brain MUST call MCP route_agent_task; 'through CLI' means surface=cli on that MCP call. The brain MUST NOT shell out to agy or call consult_antigravity directly. Only the Switchboard backend may start agy; sender-side direct agy is prohibited.",
     "The Antigravity in-app/extension surface is retired for Flash labour: always use surface=cli, never extension or app. If the named model cannot be selected and runtime-attested, return needs_model_selection; never continue on the IDE's current or a neighbouring model.",
@@ -798,6 +836,7 @@ COST_AWARE_ROUTING_RULES = [
     "The installed PreToolUse gate allows a small allowance of direct brain labour calls (default four, for non-mutating micro-work such as reading your own handoff and adjudicating a premise), then denies the next eligible labour call until relief arrives. Relief comes from a completed Switchboard dispatch whose ledger receipt verifies, a managed same-vendor reader/workhorse package, or an exact brain override registered with the local routing-override command the gate supplies. A failed, blocked, rejected, or unavailable dispatch earns no relief -- credit cannot be farmed by firing a route known to fail. Each relief opens only the next bounded block; registered overrides must appear in the final audit.",
     "Brain-context ingress defaults to at most 8,000 characters (roughly 1-2k tokens). Verification calls declare a field projection and output cap; oversized raw evidence stays outside context with its query and location.",
     hierarchy_install.CODE_GRAPH_RULE,
+    "Project Atlas: at the first touch of a project in a session, call project_map op=brief once; before editing or re-deciding, use relate or why on the anchors; record every new project, issue, or idea with project_map op=intake; prefer brief/search/why over rereading long handoffs.",
     "A decision premise is a claim whose falsity changes the patch, risk classification, or release decision. The reader locates minimal primary evidence; the brain states premise | what changes if false | bounded primary evidence and adjudicates only that range. Never launder a reader interpretation into fact.",
     "Do not accept a worker summary as proof. Validate file-and-line evidence, the actual diff, and check output before signoff.",
     "Do NOT write a routing audit into your reply. The broker records every lane automatically -- each tool call, native subagent start, brain override, and Switchboard receipt is written to an append-only session ledger, which is more reliable than a model retyping it. Show it only when the user asks for it, by running `agent-switchboard.exe routing-report --table` (or `routing-report` for the summary) and returning that output; the backend renders the table identically every time. Registering an override with the routing-override command still matters and is still recorded -- only the recited audit is gone. Hosts that want the model to attest to its own work can set AGENT_BROKER_AUDIT_MODE=require to restore the mandatory audit.",
@@ -977,11 +1016,16 @@ def init_db() -> None:
             ("task_kind", "ALTER TABLE codex_requests ADD COLUMN task_kind TEXT"),
             ("token_budget", "ALTER TABLE codex_requests ADD COLUMN token_budget INTEGER"),
             ("effort", "ALTER TABLE codex_requests ADD COLUMN effort TEXT"),
+            ("work_package_id", "ALTER TABLE codex_requests ADD COLUMN work_package_id TEXT"),
+            ("title", "ALTER TABLE codex_requests ADD COLUMN title TEXT"),
+            ("complexity", "ALTER TABLE codex_requests ADD COLUMN complexity TEXT"),
             ("worker_pid", "ALTER TABLE codex_requests ADD COLUMN worker_pid INTEGER"),
             ("worker_started_at", "ALTER TABLE codex_requests ADD COLUMN worker_started_at TEXT"),
             ("worker_completed_at", "ALTER TABLE codex_requests ADD COLUMN worker_completed_at TEXT"),
             ("mode", "ALTER TABLE codex_requests ADD COLUMN mode TEXT"),
             ("outbound_reviewed", "ALTER TABLE codex_requests ADD COLUMN outbound_reviewed INTEGER DEFAULT 0"),
+            ("max_response_chars", "ALTER TABLE codex_requests ADD COLUMN max_response_chars INTEGER"),
+            ("response_ref", "ALTER TABLE codex_requests ADD COLUMN response_ref TEXT"),
         ):
             if column_name not in codex_columns:
                 try:
@@ -1066,6 +1110,10 @@ def init_db() -> None:
         for column_name, column_sql in (
             ("request_id", "ALTER TABLE consultations ADD COLUMN request_id TEXT"),
             ("receipt_meta", "ALTER TABLE consultations ADD COLUMN receipt_meta TEXT"),
+            ("work_package_id", "ALTER TABLE consultations ADD COLUMN work_package_id TEXT"),
+            ("effort", "ALTER TABLE consultations ADD COLUMN effort TEXT"),
+            ("title", "ALTER TABLE consultations ADD COLUMN title TEXT"),
+            ("complexity", "ALTER TABLE consultations ADD COLUMN complexity TEXT"),
         ):
             if column_name not in consultation_columns:
                 try:
@@ -1084,6 +1132,9 @@ def init_db() -> None:
         }
         for column_name, column_sql in (
             ("effort", "ALTER TABLE claude_requests ADD COLUMN effort TEXT"),
+            ("work_package_id", "ALTER TABLE claude_requests ADD COLUMN work_package_id TEXT"),
+            ("title", "ALTER TABLE claude_requests ADD COLUMN title TEXT"),
+            ("complexity", "ALTER TABLE claude_requests ADD COLUMN complexity TEXT"),
             ("cli_model", "ALTER TABLE claude_requests ADD COLUMN cli_model TEXT"),
             ("worker_pid", "ALTER TABLE claude_requests ADD COLUMN worker_pid INTEGER"),
             ("worker_started_at", "ALTER TABLE claude_requests ADD COLUMN worker_started_at TEXT"),
@@ -1184,6 +1235,22 @@ def init_db() -> None:
                 open_tabs TEXT,
                 cdp_port INTEGER,
                 last_snapshot_source TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_panels (
+                id TEXT PRIMARY KEY,
+                project TEXT,
+                root_path TEXT,
+                topic TEXT,
+                host TEXT,
+                work_package_id TEXT,
+                status TEXT NOT NULL,
+                panel_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
             """
@@ -1298,7 +1365,25 @@ def register_project(name: str, root_path: str) -> dict[str, Any]:
             """,
             (name.strip(), str(root), now, now),
         )
-    return {"name": name.strip(), "root_path": str(root), "status": "registered"}
+    result = {"name": name.strip(), "root_path": str(root), "status": "registered"}
+    try:
+        import project_resolver
+
+        registry = project_resolver.load_registry()
+        known = any(
+            project_resolver.canonical_project(candidate, registry=registry)[0] in registry
+            for candidate in (name.strip(), str(root))
+        )
+    except Exception:
+        registry, known = {}, False
+    result["brief_and_map"] = known
+    if not known:
+        ids = ", ".join(sorted(registry)) or "none"
+        result["note"] = (
+            "Saved for routing only. project_brief and project_map do not know this project yet; "
+            f"file notes under one of: {ids}"
+        )
+    return result
 
 
 def run_git(root: str, args: list[str]) -> str | None:
@@ -1894,7 +1979,127 @@ def discover_codex_candidates(config: dict[str, Any]) -> list[str]:
             add(candidate)
     except OSError:
         pass
+    if _model_discovery_enabled():
+        try:
+            for candidate in cli_copies.codex_extension_copies():
+                add(candidate)
+        except Exception as exc:  # noqa: BLE001
+            log(f"codex extension copy discovery failed: {exc}")
     return candidates
+
+
+_CODEX_STALE_TTL_SECONDS = 10**12
+_CODEX_REFRESH_INTERVAL_SECONDS = 600.0
+_CODEX_REFRESH_LOCK = threading.Lock()
+_CODEX_REFRESH_RUNNING = False
+_CODEX_LAST_REFRESH_AT: float | None = None
+_CODEX_REFRESH_THREAD: threading.Thread | None = None
+_CODEX_PROBE_FAILED_AT: dict[str, float] = {}
+
+
+def _codex_copies(config: dict[str, Any]) -> list[cli_copies.CodexCopy]:
+    global _CODEX_REFRESH_RUNNING, _CODEX_LAST_REFRESH_AT, _CODEX_REFRESH_THREAD
+    if not _model_discovery_enabled():
+        return []
+    try:
+        candidates = discover_codex_candidates(config)
+        if not candidates:
+            return []
+        home_dir = Path(BROKER_DIR)
+
+        def _fetch(path: str) -> list[dict[str, Any]] | None:
+            if not _model_discovery_enabled():
+                return None
+            data = run_json_command([path, "debug", "models"], timeout=25)
+            if isinstance(data, Mapping):
+                models = data.get("models")
+                return models if isinstance(models, list) else []
+            return None
+
+        def _call_codex_copies(
+            paths: Sequence[str], *, ttl_seconds: float | None = None
+        ) -> list[cli_copies.CodexCopy]:
+            kw: dict[str, Any] = {}
+            if ttl_seconds is not None:
+                kw["ttl_seconds"] = ttl_seconds
+            copies = cli_copies.codex_copies(home_dir, paths, _fetch, **kw)
+            now_mono = time.monotonic()
+            with _CODEX_REFRESH_LOCK:
+                for item in copies:
+                    key = os.path.normcase(os.path.abspath(item.path))
+                    if item.models:
+                        _CODEX_PROBE_FAILED_AT.pop(key, None)
+                    else:
+                        _CODEX_PROBE_FAILED_AT[key] = now_mono
+            return copies
+
+        def _recently_failed() -> set[str]:
+            now_mono = time.monotonic()
+            with _CODEX_REFRESH_LOCK:
+                return {
+                    key
+                    for key, at in _CODEX_PROBE_FAILED_AT.items()
+                    if (now_mono - at) < _CODEX_REFRESH_INTERVAL_SECONDS
+                }
+
+        def _key(path: str) -> str:
+            return os.path.normcase(os.path.abspath(path))
+
+        stored = cli_copies.stored_codex_copies(home_dir, candidates)
+        stored_keys = {_key(item.path) for item in stored}
+        failed = _recently_failed()
+        missing = [c for c in candidates if _key(c) not in stored_keys and _key(c) not in failed]
+
+        if missing:
+            wanted = stored_keys | {_key(c) for c in missing}
+            copies = _call_codex_copies(
+                [c for c in candidates if _key(c) in wanted],
+                ttl_seconds=_CODEX_STALE_TTL_SECONDS,
+            )
+            with _CODEX_REFRESH_LOCK:
+                if copies and all(copy.fresh for copy in copies):
+                    _CODEX_LAST_REFRESH_AT = time.monotonic()
+            return [item for item in copies if item.models]
+
+        copies = (
+            _call_codex_copies(
+                [c for c in candidates if _key(c) in stored_keys],
+                ttl_seconds=_CODEX_STALE_TTL_SECONDS,
+            )
+            if stored
+            else []
+        )
+        with _CODEX_REFRESH_LOCK:
+            now_mono = time.monotonic()
+            due = (
+                _CODEX_LAST_REFRESH_AT is None
+                or (now_mono - _CODEX_LAST_REFRESH_AT) > _CODEX_REFRESH_INTERVAL_SECONDS
+            )
+            if copies and not _CODEX_REFRESH_RUNNING and due:
+                _CODEX_REFRESH_RUNNING = True
+                captured_candidates = [c for c in candidates if _key(c) not in failed]
+
+                def _refresh_worker() -> None:
+                    global _CODEX_REFRESH_RUNNING, _CODEX_LAST_REFRESH_AT
+                    current = threading.current_thread()
+                    try:
+                        if _model_discovery_enabled():
+                            _call_codex_copies(captured_candidates)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"codex background model refresh failed: {exc}")
+                    finally:
+                        with _CODEX_REFRESH_LOCK:
+                            if _CODEX_REFRESH_THREAD is current:
+                                _CODEX_LAST_REFRESH_AT = time.monotonic()
+                                _CODEX_REFRESH_RUNNING = False
+
+                thread = threading.Thread(target=_refresh_worker, daemon=True)
+                _CODEX_REFRESH_THREAD = thread
+                thread.start()
+        return copies
+    except Exception as exc:  # noqa: BLE001
+        log(f"codex copy discovery failed: {exc}")
+        return []
 
 
 def _codex_cli_advertises_model(codex: str, required_model: str) -> bool:
@@ -1913,10 +2118,37 @@ def discover_codex(config: dict[str, Any], required_model: str | None = None) ->
     if not candidates:
         return None
     if required_model:
+        if _model_discovery_enabled():
+            try:
+                stored = cli_copies.stored_codex_copies(Path(BROKER_DIR), candidates)
+                matched = cli_copies.copy_for_model(stored, required_model)
+                if matched:
+                    return matched
+            except Exception as exc:  # noqa: BLE001
+                log(f"codex stored copy lookup failed: {exc}")
         for candidate in candidates:
             if _codex_cli_advertises_model(candidate, required_model):
                 return candidate
     return candidates[0]
+
+
+def discover_claude_cli(config: dict[str, Any]) -> str | None:
+    configured = find_executable(config, "claude_path", ["claude", "claude.cmd", "claude.ps1"])
+    if not _model_discovery_enabled():
+        return configured
+    try:
+        if configured is None:
+            return cli_copies.newest_copy(cli_copies.claude_extension_copies())
+        try:
+            configured_exists = Path(str(configured)).is_file()
+        except OSError:
+            configured_exists = False
+        if not configured_exists:
+            return configured
+        return cli_copies.newest_copy([configured, *cli_copies.claude_extension_copies()])
+    except Exception as exc:  # noqa: BLE001
+        log(f"claude CLI discovery failed: {exc}")
+        return configured
 
 
 def discover_antigravity_cli(config: dict[str, Any]) -> str | None:
@@ -2215,6 +2447,11 @@ def store_shared_context(
     text = (redact_text(raw_content) if redact else raw_content).strip()
     if not text:
         raise ValueError("content is required")
+    response_ref_truncated = False
+    original_total_chars = len(text)
+    if len(text) > SHARED_CONTEXT_HARD_MAX_CHARS:
+        text = text[:SHARED_CONTEXT_HARD_MAX_CHARS]
+        response_ref_truncated = True
     project_info = resolve_project(project)
     digest = hashlib.sha256(
         f"{project_info.name}\0{topic or ''}\0{source or ''}\0{text}".encode("utf-8", errors="replace")
@@ -2251,7 +2488,7 @@ def store_shared_context(
     original_tokens = estimate_tokens(text)
     compressed_tokens = estimate_tokens(compressed)
     savings = 0.0 if original_tokens <= 0 else round((1 - compressed_tokens / original_tokens) * 100, 1)
-    return {
+    stored_meta: dict[str, Any] = {
         "ref": ref,
         "project": project_info.name,
         "topic": topic,
@@ -2265,6 +2502,10 @@ def store_shared_context(
         "redaction": "applied" if redact else "disabled",
         "compressed": compressed,
     }
+    if response_ref_truncated:
+        stored_meta["response_ref_truncated"] = True
+        stored_meta["untruncated_chars"] = original_total_chars
+    return stored_meta
 
 
 def query_lines(content: str, query: str, limit: int) -> str:
@@ -2546,7 +2787,7 @@ def model_family_for(target_agent: Any = None, target_model: Any = None) -> str:
     if has_claude:
         return "claude"
     if has_gemini:
-        return "antigravity" if any(t in raw for t in ("flash", "pro", "hydrogen", "argon", "neon")) else "gemini"
+        return "antigravity" if any(t in raw for t in ("flash", "pro", "hydrogen", "argon", "neon", "carbon")) else "gemini"
     return normalize_lookup(target_agent) or "antigravity"
 
 
@@ -2628,7 +2869,6 @@ def run_json_command(command: list[str], cwd: str | None = None, timeout: int = 
 
 def discover_codex_models() -> list[dict[str, Any]]:
     config = load_config()
-    codex = discover_codex(config)
     configured = config.get("codex_models") or []
     models: list[dict[str, Any]] = [
         model_entry(item["id"], item["display"], item.get("aliases") or [], "static", item)
@@ -2647,21 +2887,56 @@ def discover_codex_models() -> list[dict[str, Any]]:
             )
         elif str(item).strip():
             models.append(model_entry(str(item).strip(), source="config"))
-    if codex:
-        data = run_json_command([codex, "debug", "models"], timeout=25)
-        for item in (data or {}).get("models", []):
-            slug = str(item.get("slug") or item.get("id") or "").strip()
-            if slug:
-                aliases = [slug, str(item.get("display_name") or "")]
-                models.append(
-                    model_entry(
-                        slug,
-                        str(item.get("display_name") or slug),
-                        [alias for alias in aliases if alias],
-                        "codex-debug",
-                        item,
-                    )
+
+    live_items: list[Mapping[str, Any]] = []
+    chosen_copy: cli_copies.CodexCopy | None = None
+    if _model_discovery_enabled():
+        try:
+            chosen_copy = cli_copies.best_codex_copy(_codex_copies(config))
+            if chosen_copy and chosen_copy.models:
+                live_items = list(chosen_copy.models)
+        except Exception as exc:  # noqa: BLE001
+            log(f"codex best copy discovery failed: {exc}")
+            chosen_copy = None
+            live_items = []
+
+    if not live_items:
+        codex = discover_codex(config)
+        if codex:
+            data = run_json_command([codex, "debug", "models"], timeout=25)
+            raw_models = (data or {}).get("models", [])
+            if isinstance(raw_models, list):
+                live_items = [item for item in raw_models if isinstance(item, Mapping)]
+    elif chosen_copy and chosen_copy.fresh:
+        try:
+            listed_ids = [
+                str(item.get("slug") or item.get("id") or "").strip()
+                for item in chosen_copy.models
+                if isinstance(item, Mapping)
+                and str(item.get("slug") or item.get("id") or "").strip()
+                and (
+                    item.get("visibility") is None
+                    or str(item.get("visibility")).strip().lower() == "list"
                 )
+            ]
+            source_text = f"codex {chosen_copy.version}" if chosen_copy.version else "codex"
+            model_releases.record_live(BROKER_DIR, "codex", listed_ids, source=source_text)
+        except Exception as exc:  # noqa: BLE001
+            log(f"codex release watermark update failed: {exc}")
+
+    for item in live_items:
+        slug = str(item.get("slug") or item.get("id") or "").strip()
+        if slug:
+            aliases = [slug, str(item.get("display_name") or "")]
+            models.append(
+                model_entry(
+                    slug,
+                    str(item.get("display_name") or slug),
+                    [alias for alias in aliases if alias],
+                    "codex-debug",
+                    dict(item),
+                )
+            )
     # Keep the original catalog order, but let a live `codex debug models` entry
     # replace the static/config placeholder for the same id so role metadata is
     # not discarded during de-duplication.
@@ -2677,6 +2952,9 @@ def discover_codex_models() -> list[dict[str, Any]]:
         elif item.get("source") == "codex-debug":
             by_id[key] = item
     return [by_id[key] for key in order]
+
+
+_ORIG_DISCOVER_CODEX_MODELS = discover_codex_models
 
 
 _CODEX_ROLE_CACHE: dict[str, Any] = {"expires_at": 0.0, "roles": None}
@@ -2730,9 +3008,108 @@ def current_codex_role_model(role: str) -> str:
     return str(selected.get("id") or fallback[role])
 
 
+_ORIG_CURRENT_CODEX_ROLE_MODEL = current_codex_role_model
+
+
+_CLAUDE_STALE_TTL_SECONDS = 10**12
+_CLAUDE_REFRESH_INTERVAL_SECONDS = 21600.0
+_CLAUDE_RETRY_INTERVAL_SECONDS = 600.0
+_CLAUDE_REFRESH_LOCK = threading.Lock()
+_CLAUDE_REFRESH_IN_FLIGHT: set[str] = set()
+_CLAUDE_LAST_REFRESH_AT: dict[str, float] = {}
+_CLAUDE_REFRESH_THREADS: dict[str, threading.Thread] = {}
+_CLAUDE_MODEL_ID_RE = re.compile(
+    r"^claude-([a-z][a-z0-9]*)-(\d{1,2})(?:-(\d{1,2}))?(?:-(\d{8}))?(?:\[1m\])?$",
+    re.IGNORECASE,
+)
+
+
+def _reset_discovery_caches() -> None:
+    global _CODEX_REFRESH_RUNNING, _CODEX_LAST_REFRESH_AT, _CODEX_REFRESH_THREAD
+    with _CODEX_REFRESH_LOCK:
+        _CODEX_REFRESH_RUNNING = False
+        _CODEX_LAST_REFRESH_AT = None
+        _CODEX_REFRESH_THREAD = None
+        _CODEX_PROBE_FAILED_AT.clear()
+    with _CLAUDE_REFRESH_LOCK:
+        _CLAUDE_REFRESH_IN_FLIGHT.clear()
+        _CLAUDE_LAST_REFRESH_AT.clear()
+        _CLAUDE_REFRESH_THREADS.clear()
+
+
+def _claude_model_entry_from_id(model_id: str, source: str = "claude-cli") -> dict[str, Any]:
+    raw = str(model_id or "").strip()
+    match = _CLAUDE_MODEL_ID_RE.fullmatch(raw)
+    if match:
+        family, major, minor, _date = match.groups()
+        ver = f"{major}.{minor}" if minor else major
+        fam_low = family.lower()
+        display = f"Claude {family.title()} {ver}"
+        aliases = [f"{fam_low} {ver}", f"claude {fam_low} {ver}"]
+    else:
+        display = raw
+        aliases = [raw]
+    return model_entry(raw, display, aliases, source)
+
+
+def _call_claude_models(
+    home_dir: Path, claude_exe: str, *, ttl_seconds: float | None = None
+) -> dict[str, Any]:
+    kw: dict[str, Any] = {}
+    if ttl_seconds is not None:
+        kw["ttl_seconds"] = ttl_seconds
+    return cli_copies.claude_models(home_dir, claude_exe, **kw)
+
+
+def _start_claude_refresh_thread(home_dir: Path, claude_exe: str) -> None:
+    key = os.path.normcase(os.path.abspath(claude_exe))
+    with _CLAUDE_REFRESH_LOCK:
+        if key in _CLAUDE_REFRESH_IN_FLIGHT:
+            return
+        _CLAUDE_REFRESH_IN_FLIGHT.add(key)
+
+        def _worker() -> None:
+            current = threading.current_thread()
+            try:
+                if not _model_discovery_enabled():
+                    return
+                result = _call_claude_models(home_dir, claude_exe)
+                if isinstance(result, Mapping) and result.get("fresh"):
+                    aliases_map = result.get("aliases")
+                    targets = (
+                        [
+                            str(val).strip()
+                            for val in aliases_map.values()
+                            if isinstance(val, str) and val.strip()
+                        ]
+                        if isinstance(aliases_map, Mapping)
+                        else []
+                    )
+                    if targets:
+                        ver = result.get("version")
+                        source_text = f"claude {ver}" if ver else "claude"
+                        try:
+                            model_releases.record_live(
+                                home_dir, "claude", targets, source=source_text
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log(f"claude release watermark update failed: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                log(f"claude background model refresh failed: {exc}")
+            finally:
+                with _CLAUDE_REFRESH_LOCK:
+                    if _CLAUDE_REFRESH_THREADS.get(key) is current:
+                        _CLAUDE_REFRESH_IN_FLIGHT.discard(key)
+                        _CLAUDE_LAST_REFRESH_AT[key] = time.monotonic()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        _CLAUDE_REFRESH_THREADS[key] = thread
+        thread.start()
+
+
 def discover_claude_models() -> list[dict[str, Any]]:
     config = load_config()
-    models = list(STATIC_CLAUDE_MODELS)
+    models = [dict(item) for item in STATIC_CLAUDE_MODELS]
     for item in config.get("claude_models") or []:
         if isinstance(item, dict):
             models.append(
@@ -2745,7 +3122,101 @@ def discover_claude_models() -> list[dict[str, Any]]:
             )
         elif str(item).strip():
             models.append(model_entry(str(item).strip(), source="config"))
-    return [item for item in models if item["id"]]
+
+    if not _model_discovery_enabled():
+        return [item for item in models if item["id"]]
+
+    cli_ids: list[str] = []
+    provisional_ids: list[str] = []
+    try:
+        claude_exe = discover_claude_cli(config)
+        if claude_exe:
+            home_dir = Path(BROKER_DIR)
+            key = os.path.normcase(os.path.abspath(claude_exe))
+            stored = cli_copies.stored_claude_models(home_dir, claude_exe)
+            if stored and stored["aliases"]:
+                data = _call_claude_models(
+                    home_dir, claude_exe, ttl_seconds=_CLAUDE_STALE_TTL_SECONDS
+                )
+                for raw_id in data.get("ids") or []:
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        cli_ids.append(raw_id.strip())
+                aliases_map = data.get("aliases")
+                if isinstance(aliases_map, Mapping):
+                    for raw_id in aliases_map.values():
+                        if isinstance(raw_id, str) and raw_id.strip():
+                            cli_ids.append(raw_id.strip())
+                with _CLAUDE_REFRESH_LOCK:
+                    last = _CLAUDE_LAST_REFRESH_AT.get(key)
+                    due = (
+                        last is None
+                        or (time.monotonic() - last) > _CLAUDE_REFRESH_INTERVAL_SECONDS
+                    )
+                if due:
+                    _start_claude_refresh_thread(home_dir, claude_exe)
+            else:
+                if stored:
+                    cli_ids.extend(stored["ids"])
+                else:
+                    previous = cli_copies.previous_claude_models(home_dir, claude_exe)
+                    if previous:
+                        for raw_id in previous.get("ids") or []:
+                            if isinstance(raw_id, str) and raw_id.strip():
+                                provisional_ids.append(raw_id.strip())
+                        prev_aliases = previous.get("aliases")
+                        if isinstance(prev_aliases, Mapping):
+                            for raw_id in prev_aliases.values():
+                                if isinstance(raw_id, str) and raw_id.strip():
+                                    provisional_ids.append(raw_id.strip())
+                with _CLAUDE_REFRESH_LOCK:
+                    last = _CLAUDE_LAST_REFRESH_AT.get(key)
+                    retry_due = (
+                        last is None
+                        or (time.monotonic() - last) > _CLAUDE_RETRY_INTERVAL_SECONDS
+                    )
+                if retry_due:
+                    _start_claude_refresh_thread(home_dir, claude_exe)
+    except Exception as exc:  # noqa: BLE001
+        log(f"claude model discovery failed: {exc}")
+        cli_ids = []
+        provisional_ids = []
+
+    if not cli_ids and not provisional_ids:
+        return [item for item in models if item["id"]]
+
+    order: list[str] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in models:
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        low = mid.lower()
+        if low not in by_id:
+            order.append(low)
+            by_id[low] = item
+    for raw_id, entry_source in (
+        *[(raw, "claude-cli") for raw in cli_ids],
+        *[(raw, "claude-cli-previous") for raw in provisional_ids],
+    ):
+        entry = _claude_model_entry_from_id(raw_id, source=entry_source)
+        low = entry["id"].lower()
+        if entry_source == "claude-cli-previous" and low in {"best", *CLAUDE_MODEL_BARE_ALIASES}:
+            continue
+        if low not in by_id:
+            order.append(low)
+            by_id[low] = entry
+        else:
+            existing = by_id[low]
+            if existing.get("source") in (None, "", "static") or (
+                entry_source == "claude-cli" and existing.get("source") == "claude-cli-previous"
+            ):
+                entry["aliases"] = list(
+                    dict.fromkeys(
+                        [*(existing.get("aliases") or []), *(entry.get("aliases") or [])]
+                    )
+                )
+                by_id[low] = entry
+    return [by_id[key] for key in order]
 
 
 def antigravity_model_entry_from_slug(slug: str, source: str = "antigravity-cli") -> dict[str, Any]:
@@ -2757,9 +3228,21 @@ def antigravity_model_entry_from_slug(slug: str, source: str = "antigravity-cli"
     display = model_id
     aliases = [model_id, model_id.replace("-", " ")]
 
-    gemini_match = re.fullmatch(r"gemini-([0-9]+(?:\.[0-9]+)*)-(flash|pro|hydrogen|argon|neon)", base, re.I)
+    gemini_match = re.fullmatch(r"gemini-([0-9]+(?:\.[0-9]+)*)-(flash|pro|hydrogen|argon|neon|carbon)", base, re.I)
     claude_match = re.fullmatch(r"claude-(sonnet|opus)-([0-9]+)-([0-9]+)(-thinking)?", base, re.I)
-    if gemini_match:
+    unversioned_match = (
+        None if gemini_match else re.fullmatch(r"gemini-([a-z]+)", base, re.I)
+    )
+    if unversioned_match and effort:
+        family = unversioned_match.group(1)
+        display = f"Gemini {family.title()} ({effort.title()})"
+        aliases.extend(
+            [f"gemini {family}", f"gemini {family} {effort}", f"{family} {effort}", family]
+        )
+        if effort != "high":
+            aliases = [item for item in aliases if normalize_lookup(item) not in {
+                normalize_lookup(f"gemini {family}"), normalize_lookup(family)}]
+    elif gemini_match:
         version, tier = gemini_match.groups()
         display = f"Gemini {version} {tier.title()}"
         short = f"{version} {tier}"
@@ -3078,12 +3561,16 @@ def _load_antigravity_catalog() -> list[str]:
     return [str(s) for s in slugs] if isinstance(slugs, list) else []
 
 
-def discover_antigravity_models(force_live: bool = False) -> list[dict[str, Any]]:
+def discover_antigravity_models(
+    force_live: bool = False,
+    *,
+    allow_live: bool = True,
+) -> list[dict[str, Any]]:
     global _ANTIGRAVITY_MODEL_CACHE, _ANTIGRAVITY_MODEL_CACHE_AT, _ANTIGRAVITY_LAST_DISCOVERY_STATUS
     if (
         not force_live
         and _ANTIGRAVITY_MODEL_CACHE is not None
-        and time.monotonic() - _ANTIGRAVITY_MODEL_CACHE_AT < ANTIGRAVITY_MODEL_CACHE_SECONDS
+        and (not allow_live or time.monotonic() - _ANTIGRAVITY_MODEL_CACHE_AT < ANTIGRAVITY_MODEL_CACHE_SECONDS)
     ):
         return [dict(item) for item in _ANTIGRAVITY_MODEL_CACHE]
     config = load_config()
@@ -3104,11 +3591,11 @@ def discover_antigravity_models(force_live: bool = False) -> list[dict[str, Any]
         elif str(item).strip():
             models.append(antigravity_model_entry_from_slug(str(item).strip(), "config"))
 
-    agy = discover_antigravity_cli(config)
+    agy = discover_antigravity_cli(config) if allow_live else None
     discovered_live = False
     attempted_live = False
     live_failure: str | None = None
-    if agy and _should_probe_antigravity_models(force_live=force_live):
+    if allow_live and agy and _should_probe_antigravity_models(force_live=force_live):
         attempted_live = True
         try:
             proc = subprocess.run(
@@ -3130,6 +3617,12 @@ def discover_antigravity_models(force_live: bool = False) -> list[dict[str, Any]
                 if slugs:
                     discovered_live = True
                     _save_antigravity_catalog(slugs)
+                    try:
+                        model_releases.record_live(
+                            BROKER_DIR, "antigravity", slugs, source="agy"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"antigravity release watermark update failed: {exc}")
                 else:
                     live_failure = "malformed_or_empty_catalog"
                     _record_antigravity_discovery_failure()
@@ -3156,32 +3649,33 @@ def discover_antigravity_models(force_live: bool = False) -> list[dict[str, Any]
         for slug in cached_slugs:
             models.append(antigravity_model_entry_from_slug(slug))
 
-    if attempted_live:
-        _ANTIGRAVITY_LAST_DISCOVERY_STATUS = {
-            "live_refresh_attempted": True,
-            "live_refresh_succeeded": discovered_live,
-            "live_refresh_failure": live_failure,
-            "catalog_source": "live" if discovered_live else ("disk_cache" if used_disk_cache else "bundled_static"),
-            "catalog_fallback": used_disk_cache,
-            "catalog_stale": used_disk_cache,
-        }
-    elif force_live:
-        breaker_open = bool(agy) and _antigravity_breaker_open(
-            _read_antigravity_catalog_state()
-        )
-        _ANTIGRAVITY_LAST_DISCOVERY_STATUS = {
-            "live_refresh_attempted": False,
-            "live_refresh_succeeded": False,
-            "live_refresh_failure": "discovery_breaker_open" if breaker_open else "cli_not_found",
-            "catalog_source": "disk_cache" if used_disk_cache else "bundled_static",
-            "catalog_fallback": used_disk_cache,
-            "catalog_stale": used_disk_cache,
-        }
-    elif not force_live:
-        _ANTIGRAVITY_LAST_DISCOVERY_STATUS = {
-            "live_refresh_attempted": False,
-            "catalog_fallback": False,
-        }
+    if allow_live:
+        if attempted_live:
+            _ANTIGRAVITY_LAST_DISCOVERY_STATUS = {
+                "live_refresh_attempted": True,
+                "live_refresh_succeeded": discovered_live,
+                "live_refresh_failure": live_failure,
+                "catalog_source": "live" if discovered_live else ("disk_cache" if used_disk_cache else "bundled_static"),
+                "catalog_fallback": used_disk_cache,
+                "catalog_stale": used_disk_cache,
+            }
+        elif force_live:
+            breaker_open = bool(agy) and _antigravity_breaker_open(
+                _read_antigravity_catalog_state()
+            )
+            _ANTIGRAVITY_LAST_DISCOVERY_STATUS = {
+                "live_refresh_attempted": False,
+                "live_refresh_succeeded": False,
+                "live_refresh_failure": "discovery_breaker_open" if breaker_open else "cli_not_found",
+                "catalog_source": "disk_cache" if used_disk_cache else "bundled_static",
+                "catalog_fallback": used_disk_cache,
+                "catalog_stale": used_disk_cache,
+            }
+        elif not force_live:
+            _ANTIGRAVITY_LAST_DISCOVERY_STATUS = {
+                "live_refresh_attempted": False,
+                "catalog_fallback": False,
+            }
 
     # Keep models visible only in the IDE picker as inbox choices too.
     # OPT-IN, and deliberately default-off: cdp_list_models.mjs enumerates the
@@ -3194,7 +3688,7 @@ def discover_antigravity_models(force_live: bool = False) -> list[dict[str, Any]
     helper = BROKER_DIR / "extensions" / "antigravity-agent-broker-bridge" / "cdp_list_models.mjs"
     node = config.get("node_path") or shutil.which("node")
     port = int(config.get("antigravity_cdp_port") or 9000)
-    if config.get("antigravity_cdp_list_models", False) and node and helper.exists() and local_port_open(port):
+    if allow_live and config.get("antigravity_cdp_list_models", False) and node and helper.exists() and local_port_open(port):
         data = run_json_command([str(node), str(helper), "--port", str(port), "--timeout", "5000"], timeout=8)
         for item in (data or {}).get("models", []):
             if str(item).strip():
@@ -3212,12 +3706,48 @@ def discover_antigravity_models(force_live: bool = False) -> list[dict[str, Any]
             # The advertised entry outranks an identical static fallback so role
             # selection can distinguish an online 3.6 catalog from offline mode.
             result[seen[key]] = item
-    _ANTIGRAVITY_MODEL_CACHE = [dict(item) for item in result]
-    _ANTIGRAVITY_MODEL_CACHE_AT = time.monotonic()
+    if allow_live:
+        _ANTIGRAVITY_MODEL_CACHE = [dict(item) for item in result]
+        _ANTIGRAVITY_MODEL_CACHE_AT = time.monotonic()
     return result
 
 
+_ORIG_DISCOVER_ANTIGRAVITY_MODELS = discover_antigravity_models
+
+
 _ANTIGRAVITY_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$", re.I)
+_ANTIGRAVITY_SLOT_TIER_SUFFIX_RE = re.compile(
+    r"-(minimal|low|medium|high|xhigh|max)$", re.I
+)
+_SLOT_TIER_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+_SLOT_TIER_RANK = {tier: idx for idx, tier in enumerate(_SLOT_TIER_ORDER)}
+_CODEX_TIER_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_CODEX_TIER_RANK = {tier: idx for idx, tier in enumerate(_CODEX_TIER_ORDER)}
+
+
+def _pick_clamped_tier(
+    requested: str,
+    available_tiers: Mapping[str, Any],
+    tier_rank: Mapping[str, int],
+    *,
+    fallback_default: str | None = None,
+) -> tuple[Any, str]:
+    """Return (value, chosen_tier) clamping `requested` to `available_tiers`."""
+    if requested in available_tiers:
+        return available_tiers[requested], requested
+    req_rank = tier_rank.get(requested)
+    below = [
+        tier
+        for tier in available_tiers
+        if req_rank is not None and tier_rank.get(tier, -1) < req_rank
+    ]
+    if below:
+        chosen_tier = max(below, key=lambda tier: tier_rank[tier])
+        return available_tiers[chosen_tier], chosen_tier
+    if fallback_default and fallback_default in available_tiers:
+        return available_tiers[fallback_default], fallback_default
+    chosen_tier = min(available_tiers, key=lambda tier: tier_rank.get(tier, 999))
+    return available_tiers[chosen_tier], chosen_tier
 
 
 def _antigravity_model_effort_suffix(model: Any) -> str | None:
@@ -3234,23 +3764,43 @@ def _antigravity_effective_effort(model: Any, effort: str | None) -> str | None:
 
 
 def antigravity_model_for_effort(model: str | None, effort: str | None) -> str | None:
-    """Select the requested low/medium/high/xhigh variant when the live catalog has it."""
+    """Select the requested tier variant when live, else highest live tier below or lowest live tier."""
     model_id = str(model or "").strip()
     level = str(effort or "").strip().lower()
-    if not model_id or level not in {"low", "medium", "high", "xhigh"}:
+    if not model_id or level not in _SLOT_TIER_RANK:
         return model_id or None
-    candidate = _ANTIGRAVITY_EFFORT_SUFFIX_RE.sub(f"-{level}", model_id)
-    if candidate == model_id and re.match(r"^gemini-", model_id, re.I) and not _ANTIGRAVITY_EFFORT_SUFFIX_RE.search(model_id):
-        candidate = f"{model_id}-{level}"
-    available = {str(item.get("id") or "").lower() for item in discover_antigravity_models()}
-    if candidate.lower() in available:
-        return candidate
-    if level == "xhigh":
-        high_candidate = _ANTIGRAVITY_EFFORT_SUFFIX_RE.sub("-high", model_id)
-        if high_candidate == model_id and re.match(r"^gemini-", model_id, re.I) and not _ANTIGRAVITY_EFFORT_SUFFIX_RE.search(model_id):
-            high_candidate = f"{model_id}-high"
-        if high_candidate.lower() in available:
-            return high_candidate
+    base = _ANTIGRAVITY_SLOT_TIER_SUFFIX_RE.sub("", model_id)
+    is_gemini_base = bool(re.match(r"^gemini-", base, re.I))
+    candidate = (
+        f"{base}-{level}"
+        if (base != model_id or is_gemini_base)
+        else model_id
+    )
+    available_map: dict[str, str] = {}
+    for item in discover_antigravity_models():
+        mid = str(item.get("id") or "").strip()
+        if mid:
+            available_map.setdefault(mid.lower(), mid)
+    if model_id.lower() not in available_map:
+        catalog_models = (
+            list_agent_models("antigravity").get("catalogs", {}).get("antigravity", {}).get("models") or []
+        )
+        for item in catalog_models:
+            mid = str(item.get("id") or "").strip()
+            if mid:
+                available_map.setdefault(mid.lower(), mid)
+    if candidate.lower() in available_map:
+        return available_map[candidate.lower()]
+    if base != model_id or is_gemini_base:
+        tier_pat = re.compile(rf"^{re.escape(base)}-(minimal|low|medium|high|xhigh|max)$", re.I)
+        available_tiers: dict[str, str] = {}
+        for low_id, orig_id in available_map.items():
+            m = tier_pat.fullmatch(low_id)
+            if m:
+                available_tiers[m.group(1).lower()] = orig_id
+        if available_tiers:
+            chosen_id, _tier = _pick_clamped_tier(level, available_tiers, _SLOT_TIER_RANK)
+            return chosen_id
     return model_id
 
 
@@ -3321,6 +3871,9 @@ def list_agent_models(agent: str | None = None, project: str | None = None, topi
     return {"agent": agent or "all", "catalogs": catalogs, "defaults": defaults.get("items", [])}
 
 
+_ORIG_LIST_AGENT_MODELS = list_agent_models
+
+
 def get_model_routing_guide(agent: str | None = None, project: str | None = None, topic: str | None = None) -> dict[str, Any]:
     """Small, agent-readable guide so callers do not have to rediscover model policy."""
     catalog = list_agent_models(agent, project, topic)
@@ -3348,7 +3901,7 @@ def get_model_routing_guide(agent: str | None = None, project: str | None = None
             "Codex/Claude eligible bounded labour uses the newest live Antigravity Gemini Hydrogen High (Flash High only as fallback) through Agent Switchboard first.",
             "For one concrete package, use the matching same-vendor native reader/workhorse instead when a recorded native preference applies or Flash failed/unavailable; never auto-launch it.",
             "Choose reader for quick_check/research/search and read-only extraction; choose workhorse for implementation, drafting/planning, tests, review, bug_hunt, sanity_check, and harder routine analysis.",
-            "Flash implementation (accept-edits) and research packages run async by default with a 60-minute cap (timeout_seconds 240-10800; async=false forces the 240 s sync path; quick_check/search stay sync): route_agent_task returns request_id/receipt/poll immediately; poll request_result(request_id, wait_seconds=180) until terminal. The start earns one gate relief; overlapping accept-edits write paths are refused.",
+            "Flash implementation (accept-edits) and research packages run async by default with a 60-minute cap (timeout_seconds 1800-10800; async=false forces the 240 s sync path; quick_check/search stay sync): route_agent_task returns request_id/receipt/poll immediately; poll request_result(request_id, wait_seconds=180) until terminal. The start earns one gate relief; overlapping accept-edits write paths are refused.",
             "Gemini/Antigravity and unknown hosts have no automatic downward cost route.",
             "For flagship decisions, Codex/Claude first use their native same-vendor child agent with a bounded brief, then pass its compact descriptor to consult_decision for any required cross-vendor leg; never send whole files or articles.",
             "Use a same-vendor broker worker only when the named native role is unavailable or failed to start, and record the fallback.",
@@ -3684,24 +4237,57 @@ def version_collapse_note(family: str, requested_text: Any, matched_id: Any) -> 
     )
 
 
+_CLAUDE_COUNT_UNITS = (
+    r"times?|questions?|ways?|steps?|tries|try|attempts?|runs?|days?|hours?|"
+    r"minutes?|seconds?|items?|files?|lines?|things?|cases?|tests?|examples?|"
+    r"words?|turns?|iterations?|retries|retry|checks?|issues?|bugs?|errors?|"
+    r"warnings?|users?|agents?|models?|tokens?|bytes?|chars?|options?|opinions?|"
+    r"reviews?|passes?|rounds?|prompts?|tasks?|people|percent|more|other|different"
+)
+_PROMPT_VERSIONED_CLAUDE_RE = (
+    r"(?:(claude)[-\s])?(opus|sonnet|fable|haiku)"
+    r"(?:"
+    r"[-\s]?(\d+)\.(\d+)(?:-(\d{8}))?(?![.\-]\d)"
+    r"|(?:[-\s](\d+)-(\d+)(?:-(\d{8}))?|-(\d+))(?![.\-]\d)"
+    r"|\s+(\d+)(?:\s+(\d+)(?:-(\d{8}))?(?![.\-\s]\d)(?!\s+(?:"
+    + _CLAUDE_COUNT_UNITS
+    + r")\b)|(?![.\-\s]\d)(?!\s+(?:"
+    + _CLAUDE_COUNT_UNITS
+    + r")\b))"
+    r")"
+)
+
+
+def _canonical_claude_prompt_mention(match: re.Match[str]) -> str:
+    family = match.group(2)
+    if match.group(3) is not None:
+        major, minor, date = match.group(3), match.group(4), match.group(5)
+        if date:
+            return f"claude-{family}-{major}-{minor}-{date}"
+        return f"{family} {major}.{minor}"
+    if match.group(6) is not None:
+        major, minor, date = match.group(6), match.group(7), match.group(8)
+        return f"claude-{family}-{major}-{minor}" + (f"-{date}" if date else "")
+    if match.group(9) is not None:
+        return f"claude-{family}-{match.group(9)}"
+    major, minor, date = match.group(10), match.group(11), match.group(12)
+    if date:
+        return f"claude-{family}-{major}-{minor}-{date}"
+    return f"{family} {major}" + (f".{minor}" if minor else "")
+
+
 # Conservative model-name patterns for prompt-text detection. Order matters:
 # more specific (versioned) patterns come first so "opus 4.8" wins over bare "opus".
-# Each entry maps a regex to the canonical request text fed back into resolution.
-_PROMPT_MODEL_PATTERNS: list[tuple[str, str]] = [
+# Each entry maps a regex to canonical request text (or a match formatter) fed back
+# into resolution.
+_PROMPT_MODEL_PATTERNS: list[tuple[str, str | Callable[[re.Match[str]], str]]] = [
     # Versioned mentions must win before the bare-alias fallback below, so
-    # "Opus 5.5" resolves to the explicit claude-opus-5-5 id rather than the
-    # bare "opus" CLI alias (WP-SB9).
-    (r"opus\s*5\.5", "opus 5.5"),
-    (r"opus\s*4\.8", "opus 4.8"),
-    (r"opus\s*4\.6", "opus 4.6"),
+    # explicit versions resolve to explicit model ids rather than the bare
+    # CLI alias (WP-SB9 / WP-1108).
+    (_PROMPT_VERSIONED_CLAUDE_RE, _canonical_claude_prompt_mention),
     (r"opus", "opus"),
-    (r"sonnet\s*5\.2", "sonnet 5.2"),
-    (r"sonnet\s*5(?!\.\d)", "sonnet 5"),
-    (r"sonnet\s*4\.6", "sonnet 4.6"),
     (r"sonnet", "sonnet"),
-    (r"fable\s*5\.1", "fable 5.1"),
     (r"fable", "fable"),
-    (r"haiku\s*4\.5", "haiku 4.5"),
     (r"haiku", "haiku"),
     # Exact older versions stay exact; bare family words resolve to the newest live
     # model of that family in match_model_request (owner 2026-11-18).
@@ -3735,6 +4321,12 @@ _PROMPT_MODEL_VERB = (
 _PROMPT_MODEL_NOUN = r"(?:opinion|take|view|thoughts?|perspective|input|feedback|review|analysis)"
 
 
+_PROMPT_VERSIONED_CODEX_RE = (
+    r"gpt[-\s]?(\d+(?:\.\d+)+)[-\s]?(astra|sol|solar|luna|lunar|terra)",
+    r"(astra|sol|solar|luna|lunar|terra)\s*(\d+(?:\.\d+)+)",
+)
+
+
 def detect_model_in_prompt(prompt: Any) -> str | None:
     """Conservative: only when no model arg was passed. Returns a canonical model
     request string if the prompt explicitly asks to route to a named model
@@ -3743,15 +4335,30 @@ def detect_model_in_prompt(prompt: Any) -> str | None:
     text = " ".join(str(prompt or "").lower().split())
     if not text:
         return None
-    for pattern, canonical in _PROMPT_MODEL_PATTERNS:
+
+    def _match_mention(pattern: str) -> re.Match[str] | None:
         # Anchor the verb on whole-word boundaries so short verbs (ask/get/use/let)
         # don't match inside ordinary words ('user', 'budget', 'forget', 'targeted').
         verb_re = r"\b" + _PROMPT_MODEL_VERB + r"\b[^.!?]{0,24}?\b" + pattern + r"\b"
-        if re.search(verb_re, text):
-            return canonical
+        found = re.search(verb_re, text)
+        if found:
+            return found
         poss_re = r"\b" + pattern + r"(?:'s|s')?\s+" + _PROMPT_MODEL_NOUN + r"\b"
-        if re.search(poss_re, text):
-            return canonical
+        return re.search(poss_re, text)
+
+    m = _match_mention(_PROMPT_VERSIONED_CODEX_RE[0])
+    if m:
+        fam = {"solar": "sol", "lunar": "luna"}.get(m.group(2), m.group(2))
+        return f"gpt-{m.group(1)}-{fam}"
+    m = _match_mention(_PROMPT_VERSIONED_CODEX_RE[1])
+    if m:
+        fam = {"solar": "sol", "lunar": "luna"}.get(m.group(1), m.group(1))
+        return f"gpt-{m.group(2)}-{fam}"
+
+    for pattern, canonical in _PROMPT_MODEL_PATTERNS:
+        m = _match_mention(pattern)
+        if m:
+            return canonical(m) if callable(canonical) else canonical
     return None
 
 
@@ -3807,7 +4414,7 @@ def model_guard_text(requested_label: Any, *, strict: bool) -> str:
 # ("claude-opus-4-8") rather than collapsing to a bare CLI alias, so the
 # requested version is what actually gets passed to `claude --model`.
 _CLAUDE_VERSIONED_MODEL_RE = re.compile(
-    r"^(?:claude\s*)?(opus|sonnet|haiku|fable)\s*(\d+)(?:[.\s](\d+))?$"
+    r"^(?:claude\s*)?(opus|sonnet|haiku|fable)\s*(\d+)(?:[.\s](\d+)(?:\s+(\d{8}))?)?$"
 )
 
 
@@ -3820,35 +4427,70 @@ def parse_claude_versioned_model(text: Any) -> tuple[str, str] | None:
     match = _CLAUDE_VERSIONED_MODEL_RE.match(raw)
     if not match:
         return None
-    family_name, major, minor = match.group(1), match.group(2), match.group(3)
-    model_id = f"claude-{family_name}-{major}" + (f"-{minor}" if minor else "")
+    family_name, major, minor, date = match.group(1), match.group(2), match.group(3), match.group(4)
+    model_id = (
+        f"claude-{family_name}-{major}"
+        + (f"-{minor}" if minor else "")
+        + (f"-{date}" if date else "")
+    )
     display = f"Claude {family_name.title()} {major}" + (f".{minor}" if minor else "")
     return model_id, display
 
 
 _CODEX_FAMILY_WORD_RE = re.compile(r"^(?:gpt ?)?(?:(\d+) ?)?(astra|sol|solar|luna|lunar|terra)$")
 _CODEX_MAJOR_ONLY_RE = re.compile(r"^gpt ?(\d+)$")
+_CODEX_DYNAMIC_FAMILY_WORD_RE = re.compile(r"^(?:gpt ?)?(?:(\d+) ?)?([a-z]+)$")
 _CODEX_ID_FAMILY_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-([a-z]+)$", re.IGNORECASE)
 
 
+def _is_codex_live_visible(item: Mapping[str, Any]) -> bool:
+    if item.get("source") != "codex-debug":
+        return False
+    vis = item.get("visibility")
+    return vis is None or str(vis).strip().lower() == "list"
+
+
 def _codex_family_request(lookup: str, choices: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Owner 2026-11-18: a bare family word ('sol', 'astra', 'luna', 'terra') or a
-    major-only request ('gpt 6') means the NEWEST model of that family in the live
-    catalog. An exact model id (e.g. gpt-6.1-sol, gpt-6-astra) is never rewritten:
-    asking for a specific older model still gets exactly that model."""
+    """Owner 2026-11-18: a bare family word ('sol', 'astra', 'luna', 'terra', or a
+    live family such as 'mini') or a major-only request ('gpt 6') means the NEWEST
+    model of that family in the live catalog. An exact model id (e.g. gpt-6.1-sol,
+    gpt-6-astra) is never rewritten: asking for a specific older model still gets
+    exactly that model."""
     if any(normalize_lookup(item.get("id")) == lookup for item in choices):
         return None
+    has_live = any(
+        isinstance(item, Mapping) and item.get("source") == "codex-debug"
+        for item in choices
+    )
+    pool = (
+        [item for item in choices if isinstance(item, Mapping) and _is_codex_live_visible(item)]
+        if has_live
+        else choices
+    )
     match = _CODEX_FAMILY_WORD_RE.fullmatch(lookup)
     if match:
         major = int(match.group(1)) if match.group(1) else None
         family = {"solar": "sol", "lunar": "luna"}.get(match.group(2), match.group(2))
     else:
         major_only = _CODEX_MAJOR_ONLY_RE.fullmatch(lookup)
-        if not major_only:
-            return None
-        major, family = int(major_only.group(1)), "astra"
+        if major_only:
+            major, family = int(major_only.group(1)), "astra"
+        else:
+            dyn = _CODEX_DYNAMIC_FAMILY_WORD_RE.fullmatch(lookup) if has_live else None
+            if not dyn or dyn.group(2) in {"gpt", "codex", "openai"}:
+                return None
+            major = int(dyn.group(1)) if dyn.group(1) else None
+            family = dyn.group(2)
+            has_family_in_live = False
+            for item in pool:
+                parsed_live = _CODEX_ID_FAMILY_RE.fullmatch(str(item.get("id") or "").strip())
+                if parsed_live and parsed_live.group(2).lower() == family:
+                    has_family_in_live = True
+                    break
+            if not has_family_in_live:
+                return None
     best: tuple[tuple[int, ...], dict[str, Any]] | None = None
-    for item in choices:
+    for item in pool:
         parsed = _CODEX_ID_FAMILY_RE.fullmatch(str(item.get("id") or "").strip())
         if not parsed or parsed.group(2).lower() != family:
             continue
@@ -3858,6 +4500,40 @@ def _codex_family_request(lookup: str, choices: list[dict[str, Any]]) -> dict[st
         if best is None or version > best[0]:
             best = (version, item)
     return best[1] if best else None
+
+
+_ANTIGRAVITY_FAMILY_WORD_RE = re.compile(r"^(?:gemini\s+)?(neon)$")
+_ANTIGRAVITY_ID_FAMILY_RE = re.compile(
+    r"^gemini-(\d+(?:\.\d+)*)-([a-z]+)(?:-(low|medium|high|xhigh))?$", re.IGNORECASE
+)
+_ANTIGRAVITY_TIER_PRIORITY = {"high": 0, "xhigh": 1, "medium": 2, "low": 3, "": 4}
+
+
+def _antigravity_family_request(
+    lookup: str, choices: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Resolve a bare Antigravity family word (e.g. 'neon', 'gemini neon') to the
+    newest live catalog entry of that family; exact versioned ids still pin."""
+    if any(normalize_lookup(item.get("id")) == lookup for item in choices):
+        return None
+    match = _ANTIGRAVITY_FAMILY_WORD_RE.fullmatch(lookup)
+    if not match:
+        return None
+    family = match.group(1)
+    best: tuple[tuple[int, ...], int, dict[str, Any]] | None = None
+    for item in choices:
+        if item.get("source") != "antigravity-cli":
+            continue
+        parsed = _ANTIGRAVITY_ID_FAMILY_RE.fullmatch(str(item.get("id") or "").strip())
+        if not parsed or parsed.group(2).lower() != family:
+            continue
+        version = tuple(int(part) for part in parsed.group(1).split("."))
+        tier = (parsed.group(3) or "").lower()
+        tier_rank = -_ANTIGRAVITY_TIER_PRIORITY.get(tier, 99)
+        key = (version, tier_rank)
+        if best is None or key > (best[0], best[1]):
+            best = (version, tier_rank, item)
+    return best[2] if best else None
 
 
 def match_model_request(family: str, requested_model: Any) -> dict[str, Any]:
@@ -3889,6 +4565,26 @@ def match_model_request(family: str, requested_model: Any) -> dict[str, Any]:
                 "matches": [newest],
                 "resolved_newest_in_family": True,
             }
+    elif family == "antigravity":
+        newest = _antigravity_family_request(lookup, choices)
+        if newest is not None:
+            return {
+                "status": "matched",
+                "model": newest["id"],
+                "display": newest.get("display") or newest["id"],
+                "matches": [newest],
+                "resolved_newest_in_family": True,
+            }
+    parsed_claude = parse_claude_versioned_model(requested_text) if family == "claude" else None
+    claude_exact_keys: set[str] = set()
+    if parsed_claude:
+        parsed_id, parsed_display = parsed_claude
+        claude_exact_keys.add(normalize_lookup(parsed_id))
+        if not re.search(r"-\d{8}$", parsed_id):
+            claude_exact_keys.add(normalize_lookup(parsed_display))
+            short_alias = re.sub(r"^Claude\s+", "", parsed_display, flags=re.IGNORECASE)
+            claude_exact_keys.add(normalize_lookup(short_alias))
+
     matches: list[dict[str, Any]] = []
     req_terms = [term for term in lookup.split() if term]
     for item in choices:
@@ -3898,16 +4594,19 @@ def match_model_request(family: str, requested_model: Any) -> dict[str, Any]:
             return {"status": "matched", "model": item["id"], "display": item["display"], "matches": [item]}
         if req_terms and any(all(term in value for term in req_terms) for value in normalized_values):
             matches.append(item)
+    if claude_exact_keys:
+        for item in choices:
+            haystacks = [item.get("id", ""), item.get("display", ""), *(item.get("aliases") or [])]
+            normalized_values = {normalize_lookup(value) for value in haystacks if value}
+            if claude_exact_keys & normalized_values:
+                return {"status": "matched", "model": item["id"], "display": item["display"], "matches": [item]}
+    if family == "claude" and (parsed_claude is not None or re.search(r"\d", lookup)):
+        return {"status": "unknown", "requested": raw, "matches": [], "choices": choices}
     if len(matches) == 1:
         item = matches[0]
         return {"status": "matched", "model": item["id"], "display": item["display"], "matches": matches}
     if len(matches) > 1:
         return {"status": "ambiguous", "requested": raw, "matches": matches}
-    if family == "claude":
-        parsed = parse_claude_versioned_model(requested_text)
-        if parsed:
-            model_id, display = parsed
-            return {"status": "matched", "model": model_id, "display": display, "matches": []}
     return {"status": "unknown", "requested": raw, "matches": [], "choices": choices}
 
 
@@ -4848,6 +5547,9 @@ def resolve_model_request(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_ORIG_RESOLVE_MODEL_REQUEST = resolve_model_request
+
+
 def truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -4974,7 +5676,7 @@ def _bounded_string_list(value: Any, field: str, maximum: int) -> list[str]:
     return items
 
 
-def _bounded_research_questions(value: Any) -> list[str]:
+def _bounded_research_questions(value: Any, warnings: list[str] | None = None) -> list[str]:
     try:
         raw_items = _array_values(value, "research_questions", allow_single_string=False)
     except ValueError as exc:
@@ -4989,11 +5691,10 @@ def _bounded_research_questions(value: Any) -> list[str]:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("every research_questions item must be a nonempty string")
         question = raw.strip()
-        if len(question) > 500:
-            raise ValueError(
-                f"research_questions item {index} is {len(question)} characters; the limit is 500. "
-                "Split it into smaller, more specific questions."
-            )
+        _soft_text_limit(
+            question, 500, f"research_questions item {index}", warnings,
+            hint=" Split it into smaller, more specific questions.",
+        )
         key = question.casefold()
         if key in seen:
             raise ValueError("research_questions must be unique")
@@ -5071,16 +5772,27 @@ def prepare_flash_work_package(args: dict[str, Any], task_kind: str, prompt: str
 
 
 RESEARCH_LOCATOR_DESCRIPTION = (
-    "Exact source locator. code: L12, 12, lines 12-18, or L12:L18 (a file prefix like file.py:L12 and comma lists like L12, L40-L44 are accepted); "
-    "document: page 3, pages 3-4, section 2.1, chapter 4, lines 8-12, or #anchor; "
+    "Exact source locator. code: L12, 12, lines 12-18, or L12:L18 (a file prefix like file.py:L12, multi-range comma lists like L12, L40-L44, or command output are accepted); "
+    "document: page 3, pages 3-4, section 2.1, chapter 4, lines 8-12, #anchor, or command output; "
     "web/command/provided_context: a nonempty precise locator (web location must be an http(s) URL)."
 )
 RESEARCH_CODE_LOCATOR_RE = re.compile(
-    r"(?:L|lines?\s*)?\d+(?:\s*[-:]\s*(?:L|lines?\s*)?\d+)?", re.I
+    r"(?:L|lines?\s*)?\d+(?:\s*(?:[-:]|\.\.)\s*(?:L|lines?\s*)?\d+)?", re.I
 )
 RESEARCH_DOCUMENT_LOCATOR_RE = re.compile(
-    r"(?:pages?|p\.?|sections?|sec\.?|chapters?|ch\.?|lines?)\s+[^\s]+"
-    r"(?:\s*[-:]\s*[^\s]+)?|#[\w.-]+",
+    r"(?:pages?|p\.?|sections?|sec\.?|chapters?|ch\.?|lines?)\s+[^\s,;]+"
+    r"(?:\s*(?:[-:]|\.\.)\s*[^\s,;]+)?|#[\w.-]+",
+    re.I,
+)
+RESEARCH_DOCUMENT_CONTINUATION_RE = re.compile(
+    r"\d+(?:\.\d+)*(?:\s*(?:[-:]|\.\.)\s*\d+(?:\.\d+)*)?", re.I
+)
+RESEARCH_COMMAND_OUTPUT_LOCATOR_RE = re.compile(
+    r"^(?:"
+    r"(?:command(?:[\s_-]+(?:output|stdout|stderr))?|stdout|stderr)"
+    r"|(?:exit(?:\s+(?:code|status))?\s*\d+)"
+    r"|(?:(?:pytest|unittest|test|git|rg|grep|python|cli|cmd|command)\s+(?:output|stdout|stderr))"
+    r")(?:\s*(?:[:(\[-]\s*[^)\]]+[)\]]?|\s+(?:L|lines?\s*)?\d+(?:\s*(?:[-:]|\.\.)\s*(?:L|lines?\s*)?\d+)?))?$",
     re.I,
 )
 
@@ -5405,8 +6117,10 @@ def _valid_research_code_part(part: str) -> bool:
         return False
     if RESEARCH_CODE_LOCATOR_RE.fullmatch(part):
         return True
-    for idx, char in enumerate(part):
-        if char == ":":
+    for sep in (":", "#"):
+        for idx, char in enumerate(part):
+            if char != sep:
+                continue
             cand_prefix = part[:idx].strip()
             cand_remainder = part[idx + 1:].strip()
             if not cand_prefix or not cand_remainder:
@@ -5419,12 +6133,14 @@ def _valid_research_code_part(part: str) -> bool:
                 and cand_prefix[1] == ":"
                 and cand_prefix[2] in ("/", "\\")
             )
-            if is_win_drive:
-                if cand_prefix[2:].count(":") != 0:
+            if sep == ":":
+                if is_win_drive:
+                    if cand_prefix[2:].count(":") != 0:
+                        continue
+                elif ":" in cand_prefix:
                     continue
-            else:
-                if ":" in cand_prefix:
-                    continue
+            elif "#" in cand_prefix:
+                continue
             if " " in cand_prefix and not is_win_drive:
                 continue
             if RESEARCH_CODE_LOCATOR_RE.fullmatch(cand_remainder):
@@ -5432,17 +6148,52 @@ def _valid_research_code_part(part: str) -> bool:
     return False
 
 
+def _split_research_locator_parts(locator: str) -> list[str]:
+    normalized = str(locator or "").strip().replace("–", "-").replace("—", "-")
+    if not normalized:
+        return []
+    raw_parts = re.split(r"[,;]|\s+(?:and|&|/)\s+", normalized, flags=re.I)
+    return [p.strip() for p in raw_parts if p.strip()]
+
+
 def _valid_research_code_locator(locator: str) -> bool:
     if not isinstance(locator, str):
         return False
-    locator = locator.strip().replace("–", "-").replace("—", "-")
-    if not locator:
-        return False
-    raw_parts = re.split(r"[,;]", locator)
-    parts = [p.strip() for p in raw_parts if p.strip()]
+    parts = _split_research_locator_parts(locator)
     if not parts or len(parts) > 20:
         return False
     return all(_valid_research_code_part(p) for p in parts)
+
+
+def _valid_research_document_locator(locator: str) -> bool:
+    if not isinstance(locator, str):
+        return False
+    normalized = locator.strip().replace("–", "-").replace("—", "-")
+    if not normalized:
+        return False
+    if RESEARCH_DOCUMENT_LOCATOR_RE.fullmatch(normalized) or _valid_research_code_locator(normalized):
+        return True
+    parts = _split_research_locator_parts(normalized)
+    if not parts or len(parts) > 20:
+        return False
+    first = parts[0]
+    if not (RESEARCH_DOCUMENT_LOCATOR_RE.fullmatch(first) or _valid_research_code_part(first)):
+        return False
+    return all(
+        RESEARCH_DOCUMENT_LOCATOR_RE.fullmatch(p)
+        or _valid_research_code_part(p)
+        or RESEARCH_DOCUMENT_CONTINUATION_RE.fullmatch(p)
+        for p in parts[1:]
+    )
+
+
+def _valid_research_command_output_locator(locator: str) -> bool:
+    if not isinstance(locator, str):
+        return False
+    text = locator.strip().replace("–", "-").replace("—", "-")
+    if not text:
+        return False
+    return bool(RESEARCH_COMMAND_OUTPUT_LOCATOR_RE.fullmatch(text))
 
 
 def _valid_research_locator(source_kind: str, location: str, locator: str) -> bool:
@@ -5450,9 +6201,9 @@ def _valid_research_locator(source_kind: str, location: str, locator: str) -> bo
         parsed = urllib.parse.urlparse(location)
         return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
     if source_kind == "code":
-        return _valid_research_code_locator(locator)
+        return _valid_research_code_locator(locator) or _valid_research_command_output_locator(locator)
     if source_kind == "document":
-        return bool(RESEARCH_DOCUMENT_LOCATOR_RE.fullmatch(locator)) or _valid_research_code_locator(locator)
+        return _valid_research_document_locator(locator) or _valid_research_command_output_locator(locator)
     return True
 
 
@@ -5482,6 +6233,22 @@ def _scope_boundary(package: Mapping[str, Any], roots: list[Path]) -> list[str]:
     return [key for key in boundary if key]
 
 
+def _research_all_answered_with_evidence(coverage_items: list[Any]) -> bool:
+    if not coverage_items:
+        return False
+    for item in coverage_items:
+        if not isinstance(item, dict):
+            return False
+        if item.get("status") != "answered":
+            return False
+        if not str(item.get("answer") or "").strip():
+            return False
+        ev = item.get("evidence")
+        if not isinstance(ev, list) or not _research_evidence_keys(ev):
+            return False
+    return True
+
+
 def _validate_single_scope_gap(
     gap: Any,
     index: int,
@@ -5489,6 +6256,9 @@ def _validate_single_scope_gap(
     boundary: list[str],
     coverage_items: list[Any],
     criteria_count: int,
+    *,
+    allow_answered_mismatch: bool = False,
+    caveats: list[dict[str, str]] | None = None,
 ) -> list[str]:
     """Validate one scope_gaps entry and return any error messages."""
     label = f"scope_gaps[{index}]"
@@ -5515,9 +6285,21 @@ def _validate_single_scope_gap(
         entry = coverage_items[number - 1] if number <= len(coverage_items) else None
         entry_gaps = entry.get("gaps") if isinstance(entry, dict) else None
         if not (isinstance(entry_gaps, list) and any(str(g or "").strip() for g in entry_gaps)):
-            errors.append(
-                f"scope_gaps entry affects question {number} but research_coverage lists no gap for it"
-            )
+            if entry is not None and allow_answered_mismatch:
+                if caveats is not None:
+                    caveats.append(
+                        {
+                            "code": "scope_gaps_coverage_mismatch",
+                            "detail": (
+                                f"scope_gaps entry affects question {number} which reported answered "
+                                "with no research_coverage gap; treated as completed_with_gaps"
+                            ),
+                        }
+                    )
+            else:
+                errors.append(
+                    f"scope_gaps entry affects question {number} but research_coverage lists no gap for it"
+                )
     elif kind == "criterion" and number > criteria_count:
         errors.append(f"{label} affects criterion {number} but the package has {criteria_count} criteria")
     return errors
@@ -5578,6 +6360,8 @@ def _validate_scope_gaps(
     coverage_items: list[Any],
     expected_criteria: list[Any],
     criteria: list[Any],
+    *,
+    caveats: list[dict[str, str]] | None = None,
 ) -> list[str]:
     """Rules for a completed result that lists files outside its read scope."""
     raw = structured.get("scope_gaps")
@@ -5594,14 +6378,31 @@ def _validate_scope_gaps(
         errors.append(f"scope_gaps allows at most {SCOPE_GAP_MAX_ITEMS} entries")
     boundary = _scope_boundary(package, roots)
     criteria_count = len(expected_criteria) or len(criteria)
+    allow_answered_mismatch = bool(
+        (package.get("research_questions") or []) and _research_all_answered_with_evidence(coverage_items)
+    )
+    pending_caveats: list[dict[str, str]] = []
     for index, gap in enumerate(raw, 1):
-        errors.extend(_validate_single_scope_gap(gap, index, roots, boundary, coverage_items, criteria_count))
+        errors.extend(
+            _validate_single_scope_gap(
+                gap,
+                index,
+                roots,
+                boundary,
+                coverage_items,
+                criteria_count,
+                allow_answered_mismatch=allow_answered_mismatch,
+                caveats=pending_caveats,
+            )
+        )
     evidence_count = len([item for item in (structured.get("evidence") or []) if item])
     for item in coverage_items:
         if isinstance(item, dict) and isinstance(item.get("evidence"), list):
             evidence_count += len([e for e in item["evidence"] if e])
     if evidence_count == 0:
         errors.append("completed_with_gaps requires in-scope evidence")
+    if not errors and caveats is not None and pending_caveats:
+        caveats.extend(pending_caveats)
     return errors
 
 
@@ -5692,6 +6493,57 @@ def _criterion_token_overlap(dispatched: Any, reported: Any) -> float:
     if not want_tokens or not got_tokens:
         return 0.0
     return len(want_tokens & got_tokens) / min(len(want_tokens), len(got_tokens))
+
+
+_INTENT_TRIGGER_RE = re.compile(r"\b(intentional(?:ly)?|by design|designed behavior|explicit alias)\b", re.I)
+_INTENT_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|[;\n]+|\s+(?:but|however|although)\s+", re.I)
+_INTENT_TERM = r"(?:intentional(?:ly)?|by design|designed behavior|explicit alias)"
+_INTENT_QUESTION_RE = re.compile(
+    rf"\bwhether\b.*\b{_INTENT_TERM}\b"
+    rf"|\bif\s+(?:it|this|that|the\s+\w+)\s+(?:is|was|are|were)\s+(?:\w+\s+){{0,2}}?{_INTENT_TERM}\b",
+    re.I,
+)
+_INTENT_OPEN_RE = re.compile(
+    r"\b(?:design intent open|intent(?: is)?(?: left)? open|"
+    r"(?:kept|keeping|left|leaving)\s+(?:the\s+)?(?:design\s+)?(?:intent|question)(?:\s+\w+){0,2}\s+open|"
+    r"treated as observed|observed behaviou?r only|intent (?:is )?(?:unknown|unclear|undetermined)|"
+    r"unknown whether|unclear whether)\b",
+    re.I,
+)
+_INTENT_NEGATION_RE = re.compile(
+    rf"\b(?:not|never|isn't|wasn't|aren't|weren't)\s+(?:\w+\s+){{0,2}}?{_INTENT_TERM}\b"
+    rf"|\bcannot\s+be\s+(?:confirmed|verified|shown|determined)\s+as\s+{_INTENT_TERM}\b"
+    rf"|\bno\s+(?:claim|evidence|indication|proof)\b[^.,;]*?\b{_INTENT_TERM}\b"
+    rf"|\bwithout\s+evidence\b[^.,;]*?\b{_INTENT_TERM}\b",
+    re.I,
+)
+_INTENT_OWN_ACTION_RE = re.compile(
+    r"\b(?:were|was)\s+intentionally\s+not\s+"
+    r"(?:accessed|read|opened|modified|edited|changed|touched|run|executed|staged|tested|inspected)\b"
+    r"|\bintentionally\s+not\s+\w+ed\b[^.]*\b(?:per|following|as instructed)\b"
+    r"|\b(?:i|we)\s+(?:\w+\s+)?(?:deliberately|intentionally)\b",
+    re.I,
+)
+
+def _unsupported_intent_claim_clauses(statement: str) -> list[str]:
+    """Clauses that assert intent/by-design behaviour (affirmatively or speculatively).
+
+    Negations, whether-questions, open-intent qualifiers and statements about the
+    worker's own actions are not claims about the code and are skipped.
+    """
+    flagged = []
+    for clause in _INTENT_CLAUSE_SPLIT_RE.split(str(statement or "")):
+        if not clause or not _INTENT_TRIGGER_RE.search(clause):
+            continue
+        if (
+            _INTENT_QUESTION_RE.search(clause)
+            or _INTENT_OPEN_RE.search(clause)
+            or _INTENT_NEGATION_RE.search(clause)
+            or _INTENT_OWN_ACTION_RE.search(clause)
+        ):
+            continue
+        flagged.append(clause)
+    return flagged
 
 
 def _validate_criteria_by_id(
@@ -6051,14 +6903,36 @@ def validate_flash_workhorse_result(
                             "detail": f"criterion {index} was reported with different wording than dispatched",
                         }
                     )
+    is_read_only_research = read_only and (
+        normalize_task_kind(package.get("task_kind")) == "research"
+        or bool(research_questions)
+    )
     if worker_status == "completed":
         if ambiguities:
-            errors.append(
-                "status=completed contradicts non-empty ambiguities; if an entry is only a file "
-                "outside a read-only package's scope, report it in scope_gaps instead"
-            )
+            if is_read_only_research:
+                nonempty_ambiguities = [
+                    str(item or "").strip()
+                    for item in ambiguities
+                    if str(item or "").strip()
+                ]
+                detail = "; ".join(nonempty_ambiguities[:5])
+                if len(nonempty_ambiguities) > 5:
+                    detail += f" (+{len(nonempty_ambiguities) - 5} more)"
+                caveats.append(
+                    {
+                        "code": "completed_with_ambiguities",
+                        "detail": detail or "read-only research reported status=completed with non-empty ambiguities",
+                    }
+                )
+            else:
+                errors.append(
+                    "status=completed contradicts non-empty ambiguities; if an entry is only a file "
+                    "outside a read-only package's scope, report it in scope_gaps instead"
+                )
         errors.extend(
-            _validate_scope_gaps(structured, package, roots, coverage_items, expected_criteria, criteria)
+            _validate_scope_gaps(
+                structured, package, roots, coverage_items, expected_criteria, criteria, caveats=caveats
+            )
         )
         if not (expected_criteria and has_criteria_ids):
             if any(not isinstance(item, dict) or item.get("status") != "passed" for item in criteria):
@@ -6071,7 +6945,7 @@ def validate_flash_workhorse_result(
             errors.append("every claims item must be an object")
             continue
         statement = str(claim.get("statement") or "")
-        if re.search(r"\b(intentional|by design|designed behavior|explicit alias)\b", statement, re.I):
+        if _unsupported_intent_claim_clauses(statement):
             evidence = claim.get("evidence") or []
             if claim.get("basis") != "observed" or not evidence:
                 errors.append("intentional/by-design claim lacks observed primary evidence")
@@ -6107,7 +6981,82 @@ def validate_flash_workhorse_result(
                     ),
                 }
             )
+    _normalize_returned_acceptance_criteria(structured, expected_criteria, has_criteria_ids)
     return structured, errors
+
+
+def _normalize_returned_acceptance_criteria(
+    structured: dict[str, Any],
+    expected_criteria: list[Any],
+    has_criteria_ids: bool,
+) -> None:
+    """Restore dispatched criterion wording on matched entries and add missing ones as not_reported."""
+    if not expected_criteria:
+        return
+    raw_criteria = structured.get("acceptance_criteria")
+    if not isinstance(raw_criteria, list):
+        return
+
+    expected_ids = [f"AC{index}" for index in range(1, len(expected_criteria) + 1)]
+    expected_by_id = dict(zip(expected_ids, expected_criteria))
+    normalized: list[Any] = []
+
+    if has_criteria_ids:
+        seen_ids: set[str] = set()
+        for item in raw_criteria:
+            if not isinstance(item, dict):
+                normalized.append(item)
+                continue
+            copy_item = dict(item)
+            raw_id = copy_item.get("id")
+            entry_id = str(raw_id).strip() if raw_id is not None else ""
+            if entry_id and entry_id in expected_by_id and entry_id not in seen_ids:
+                seen_ids.add(entry_id)
+                got = str(copy_item.get("criterion") or "").strip()
+                want = expected_by_id[entry_id]
+                swapped = _criterion_match(want, got) != "exact" and any(
+                    other_id != entry_id and _criterion_match(other_text, got) == "exact"
+                    for other_id, other_text in expected_by_id.items()
+                )
+                if not swapped:
+                    copy_item["criterion"] = str(want)
+            normalized.append(copy_item)
+        for cid, want in zip(expected_ids, expected_criteria):
+            if cid not in seen_ids:
+                normalized.append(
+                    {
+                        "id": cid,
+                        "criterion": str(want),
+                        "status": "not_reported",
+                        "evidence": [],
+                    }
+                )
+    else:
+        pos = 0
+        for item in raw_criteria:
+            if not isinstance(item, dict):
+                normalized.append(item)
+                continue
+            copy_item = dict(item)
+            if pos < len(expected_criteria):
+                want = expected_criteria[pos]
+                got = str(copy_item.get("criterion") or "").strip()
+                if _criterion_match(want, got) != "missing":
+                    copy_item["criterion"] = str(want)
+                pos += 1
+            normalized.append(copy_item)
+        include_id = len(raw_criteria) == 0
+        for index in range(pos, len(expected_criteria)):
+            entry: dict[str, Any] = {
+                "criterion": str(expected_criteria[index]),
+                "status": "not_reported",
+                "evidence": [],
+            }
+            if include_id:
+                entry = {"id": f"AC{index + 1}", **entry}
+            normalized.append(entry)
+
+    structured["acceptance_criteria"] = normalized
 
 
 def _normalize_criterion(text: Any) -> str:
@@ -6389,10 +7338,31 @@ class ClaudeStreamParseResult:
 
     response: str
     actual_model: str | None = None
+    usage: dict[str, int] | None = None
+
+
+_CLAUDE_USAGE_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+def _claude_result_usage(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    out = {
+        k: raw[k]
+        for k in _CLAUDE_USAGE_KEYS
+        if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and raw[k] >= 0
+    }
+    return out or None
 
 
 def parse_claude_stream_output(stdout: str) -> ClaudeStreamParseResult:
     result: str | None = None
+    usage: dict[str, int] | None = None
     assistant_text: list[str] = []
     delta_text: list[str] = []
     actual_model: str | None = None
@@ -6403,6 +7373,8 @@ def parse_claude_stream_output(stdout: str) -> ClaudeStreamParseResult:
             continue
         if not isinstance(payload, dict):
             continue
+        if payload.get("type") == "result":
+            usage = _claude_result_usage(payload.get("usage")) or usage
         if payload.get("type") == "result" and payload.get("result"):
             result = str(payload.get("result"))
             continue
@@ -6431,7 +7403,7 @@ def parse_claude_stream_output(stdout: str) -> ClaudeStreamParseResult:
         response = "\n".join(item.strip() for item in assistant_text if item.strip()).strip()
     else:
         response = "".join(delta_text).strip()
-    return ClaudeStreamParseResult(response=response, actual_model=actual_model)
+    return ClaudeStreamParseResult(response=response, actual_model=actual_model, usage=usage)
 
 
 # Bare Claude CLI aliases: these family-match any concrete Claude id that names the same
@@ -6520,16 +7492,27 @@ class ClaudeConsultResult:
     initial_model: str | None = None
     attempted_models: tuple[str, ...] = ()
     fallback_reason: str | None = None
+    usage: dict[str, int] | None = None
 
 
-def consult_timeout_message(agent: str, timeout: int, partial: str | None = None) -> str:
+def consult_timeout_message(
+    agent: str, timeout: int, partial: str | None = None, *, async_worker: bool = False
+) -> str:
     """Never hardcode a specific caller's name here: this message fires for any MCP
-    client (Codex, Claude, or another host) that hits the synchronous call limit."""
-    lines = [
-        f"{agent} timed out after {timeout} seconds (synchronous MCP call limit).",
-        "The request reached the CLI, but it did not finish quickly enough for a synchronous MCP response.",
-        "Use a smaller/batched prompt for direct consults, or route the work asynchronously through the extension/inbox path.",
-    ]
+    client (Codex, Claude, or another host) that hits the synchronous call limit, or for
+    a detached async worker that hits its own timeout_seconds cap."""
+    if async_worker:
+        lines = [
+            f"{agent} timed out after {timeout} seconds (detached worker time limit).",
+            f"The detached worker reached its {timeout}s timeout_seconds limit before finishing.",
+            "Resend with a larger timeout_seconds or a smaller package.",
+        ]
+    else:
+        lines = [
+            f"{agent} timed out after {timeout} seconds (synchronous MCP call limit).",
+            "The request reached the CLI, but it did not finish quickly enough for a synchronous MCP response.",
+            "Use a smaller/batched prompt for direct consults, or route the work asynchronously through the extension/inbox path.",
+        ]
     caller = str(os.environ.get("AGENT_BROKER_CALLER") or _MCP_CLIENT_NAME or "").strip()
     if caller:
         lines.insert(1, f"Caller: {caller}.")
@@ -6559,9 +7542,57 @@ class CodexStreamParseResult:
     thread_id: str | None = None
 
 
+_CODEX_STREAM_STRONG_EVENT_TYPES = frozenset({
+    "thread.started",
+    "turn.started",
+    "turn.completed",
+    "turn.failed",
+    "item.started",
+    "item.updated",
+    "item.completed",
+    "token_count",
+    "response_item",
+    "session_meta",
+    "event_msg",
+    "agent_message",
+    "response.output_text.done",
+    "response.completed",
+})
+_CODEX_STREAM_EVENT_TYPES = _CODEX_STREAM_STRONG_EVENT_TYPES | frozenset({"error"})
+
+
+def _extract_codex_item_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, Mapping):
+        return ""
+    direct = item.get("text")
+    if isinstance(direct, str) and direct.strip():
+        return direct
+    content = item.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str) and part:
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype in {"", "text", "output_text", "message"}:
+                    text = part.get("text") or part.get("value") or part.get("content")
+                    if isinstance(text, str) and text:
+                        parts.append(text)
+        joined = "".join(parts)
+        if joined.strip():
+            return joined
+    return ""
+
+
 def parse_codex_stream_output(stdout: str) -> CodexStreamParseResult:
     thread_id: str | None = None
     agent_messages: list[str] = []
+    fallback_messages: list[str] = []
     for line in str(stdout or "").splitlines():
         try:
             payload = json.loads(line)
@@ -6576,13 +7607,132 @@ def parse_codex_stream_output(stdout: str) -> CodexStreamParseResult:
             continue
         if ptype == "item.completed":
             item = payload.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = str(item.get("text") or "")
-                if text.strip():
-                    agent_messages.append(text)
+            if isinstance(item, dict):
+                itype = item.get("type")
+                if itype == "agent_message" or (itype == "message" and item.get("role") == "assistant"):
+                    text = _extract_codex_item_text(item)
+                    if text.strip():
+                        agent_messages.append(text)
             continue
-    response = agent_messages[-1].strip() if agent_messages else ""
+        if ptype in {"agent_message", "response.output_text.done"}:
+            text = _extract_codex_item_text(payload) or _extract_codex_item_text(payload.get("item"))
+            if text.strip():
+                agent_messages.append(text)
+            continue
+        if ptype in {"turn.completed", "response.completed"}:
+            for candidate in (payload.get("response"), payload.get("output_text"), payload.get("message")):
+                text = _extract_codex_item_text(candidate) if isinstance(candidate, Mapping) else (
+                    candidate if isinstance(candidate, str) else ""
+                )
+                if text.strip():
+                    fallback_messages.append(text)
+                    break
+    if agent_messages:
+        response = agent_messages[-1].strip()
+    elif fallback_messages:
+        response = fallback_messages[-1].strip()
+    else:
+        response = ""
     return CodexStreamParseResult(response=response, thread_id=thread_id)
+
+
+def _split_codex_wrapped_stream(text: str) -> tuple[str, str, str]:
+    """Return (prefix, stream_body, suffix) if wrapped in exit/timeout boilerplate."""
+    raw = str(text or "")
+    prefix = ""
+    suffix = ""
+    body = raw
+    if "\nSTDOUT:\n" in raw:
+        head, rest = raw.split("\nSTDOUT:\n", 1)
+        prefix = head.strip()
+        if "\nSTDERR:\n" in rest:
+            body, tail = rest.split("\nSTDERR:\n", 1)
+            if tail.strip():
+                suffix = tail.strip()
+        else:
+            body = rest
+    elif "\nPartial response before timeout:\n\n" in raw:
+        head, body = raw.split("\nPartial response before timeout:\n\n", 1)
+        prefix = head.strip()
+    return prefix, body, suffix
+
+
+def _is_codex_raw_stream(text: str) -> bool:
+    """True when text is a Codex `--json` JSONL event stream (not ordinary prose/JSON)."""
+    _, body, _ = _split_codex_wrapped_stream(text)
+    nonempty = 0
+    stream_events = 0
+    strong_events = 0
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        nonempty += 1
+        if not stripped.startswith("{"):
+            continue
+        try:
+            payload = json.loads(stripped)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        ptype = str(payload.get("type") or "").strip()
+        if ptype in _CODEX_STREAM_EVENT_TYPES:
+            stream_events += 1
+            if ptype in _CODEX_STREAM_STRONG_EVENT_TYPES:
+                strong_events += 1
+    if stream_events == 0:
+        return False
+    if stream_events == 1:
+        return nonempty == 1 and strong_events == 1
+    return stream_events >= 2 and (stream_events / max(1, nonempty) >= 0.5 or stream_events >= 5)
+
+
+def _extract_codex_message_from_raw(raw: str) -> tuple[str, bool]:
+    """Extract the final message (or compact diagnostic) from a Codex raw JSONL stream.
+    Returns (message, was_stream)."""
+    text = str(raw or "")
+    if not _is_codex_raw_stream(text):
+        return text, False
+    prefix, body, suffix = _split_codex_wrapped_stream(text)
+    parsed = parse_codex_stream_output(body)
+    event_count = 0
+    stream_error = ""
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            payload = json.loads(stripped)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        ptype = str(payload.get("type") or "").strip()
+        if ptype in _CODEX_STREAM_EVENT_TYPES:
+            event_count += 1
+        if ptype in {"error", "turn.failed"}:
+            err = payload.get("error")
+            msg = (
+                err.get("message") if isinstance(err, Mapping) else None
+            ) or payload.get("message")
+            if isinstance(msg, str) and msg.strip():
+                stream_error = msg.strip()[:400]
+    extracted = parsed.response
+    if not extracted:
+        parts = [
+            f"Codex event stream ({event_count} events) ended without a final agent_message; "
+            "full stream stored behind context reference."
+        ]
+        if stream_error:
+            parts.append(f"Last stream error: {stream_error}")
+        extracted = " ".join(parts)
+    if prefix:
+        assembled = [prefix, extracted]
+        if suffix:
+            assembled.append(f"STDERR:\n{suffix[:1000]}")
+        return "\n\n".join(part for part in assembled if part), True
+    return extracted, True
 
 
 _CODEX_THREAD_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,80}$")
@@ -6665,6 +7815,7 @@ class CodexConsultResult:
     requested_effort: str | None
     actual_effort: str | None
     model_attested: bool
+    raw_stream: str | None = None
 
 
 # WP-SB6: prefixed onto every prompt sent to a codex or claude CLI CHILD -- the
@@ -6722,6 +7873,8 @@ def consult_codex(
     effort: str | None = None,
     timeout: int = SYNC_CONSULT_TIMEOUT_SECONDS,
     outbound_reviewed: bool = False,
+    *,
+    workspace_root: str | None = None,
 ) -> CodexConsultResult:
     sandbox = normalize_codex_mode(mode)
     config = load_config()
@@ -6745,6 +7898,9 @@ def consult_codex(
             model_attested=False,
         )
     project_info = resolve_project(project)
+    ws_root = _existing_workspace_root(workspace_root)
+    if ws_root is not None:
+        project_info = ProjectInfo(project_info.name, ws_root)
     command = [
         codex,
         "exec",
@@ -6861,6 +8017,8 @@ def consult_codex(
         command, project_info.root_path, _with_child_marker(sanitize_prompt(outbound_prompt)), timeout=timeout
     )
     parsed = parse_codex_stream_output(stdout)
+    stdout_is_stream = _is_codex_raw_stream(stdout)
+    raw_stream = stdout if stdout_is_stream else None
     actual_model: str | None = None
     actual_effort: str | None = None
     rollout_path = _codex_rollout_path_by_thread_id(parsed.thread_id)
@@ -6870,24 +8028,37 @@ def consult_codex(
         # would leave a dangling session row and would also discard the runtime evidence
         # used to audit the broker's attestation later.
     if code == 124:
+        partial_text = parsed.response or (
+            "(raw Codex event stream stored behind context reference)" if stdout_is_stream else stdout
+        )
         return CodexConsultResult(
-            response=consult_timeout_message("Codex", timeout, parsed.response or stdout),
+            response=consult_timeout_message("Codex", timeout, partial_text),
             requested_model=model_name,
             actual_model=actual_model,
             requested_effort=effort,
             actual_effort=actual_effort,
             model_attested=False,
+            raw_stream=raw_stream,
         )
     if code != 0:
+        stdout_body = parsed.response or (
+            "(raw Codex event stream stored behind context reference)" if stdout_is_stream else stdout
+        )
         return CodexConsultResult(
-            response=f"Codex exited with code {code}.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}".strip(),
+            response=f"Codex exited with code {code}.\nSTDOUT:\n{stdout_body}\nSTDERR:\n{stderr}".strip(),
             requested_model=model_name,
             actual_model=actual_model,
             requested_effort=effort,
             actual_effort=actual_effort,
             model_attested=False,
+            raw_stream=raw_stream,
         )
-    response_text = parsed.response or stdout or stderr or "Codex returned no output."
+    if parsed.response:
+        response_text = parsed.response
+    elif stdout_is_stream:
+        response_text, _ = _extract_codex_message_from_raw(stdout)
+    else:
+        response_text = stdout or stderr or "Codex returned no output."
     if model_name:
         attested = codex_model_attested(model_name, actual_model)
         if not attested:
@@ -6904,6 +8075,7 @@ def consult_codex(
         requested_effort=effort,
         actual_effort=actual_effort,
         model_attested=attested,
+        raw_stream=raw_stream,
     )
 
 
@@ -6920,7 +8092,7 @@ def consult_claude(
     initial_model = str(
         model_name or config.get("claude_model") or os.environ.get("CLAUDE_MODEL") or ""
     ).strip() or None
-    claude = find_executable(config, "claude_path", ["claude", "claude.cmd", "claude.ps1"])
+    claude = discover_claude_cli(config)
     if not claude:
         return ClaudeConsultResult(
             response=(
@@ -7029,8 +8201,35 @@ def consult_claude(
             initial_model=initial_model,
             attempted_models=tuple(attempts),
             fallback_reason=fallback_reason,
+            usage=parsed.usage,
         )
     raise AssertionError("Claude frontier candidate list must not be empty")
+
+
+_AGY_QUOTA_RE = re.compile(
+    r"individual quota reached|quota (?:reached|exceeded|exhausted)|resource[_ ]exhausted"
+    r"|rate[- ]limit(?:ed| exceeded)|\b429 too many requests|(?:http|status|code)[ :=]*429\b",
+    re.I,
+)
+_AGY_AUTH_RE = re.compile(r"authentication required", re.I)
+_AGY_ELIGIBILITY_RE = re.compile(
+    r"eligibility check failed|not eligible for antigravity|verify your account to continue",
+    re.I,
+)
+
+
+def _agy_failure_kind(text: Any) -> str | None:
+    """'eligibility', 'auth', or 'quota' when an agy failure text says so; never for a JSON envelope."""
+    body = str(text or "")
+    if not body or body.lstrip().startswith("{"):
+        return None
+    if _AGY_ELIGIBILITY_RE.search(body):
+        return "eligibility"
+    if _AGY_AUTH_RE.search(body):
+        return "auth"
+    if _AGY_QUOTA_RE.search(body):
+        return "quota"
+    return None
 
 
 def _antigravity_cli_home() -> Path:
@@ -7048,11 +8247,14 @@ def _antigravity_cli_home() -> Path:
 # line (which must carry the package id marker) is capped separately from
 # the full per-line scan used to count steps and recover the last action.
 FLASH_TIMEOUT_FIRST_LINE_CAP_BYTES = 64 * 1024
+FLASH_ATTESTATION_FIRST_LINE_CAP_BYTES = 1024 * 1024
+FLASH_ATTESTATION_STREAM_CAP_BYTES = 16 * 1024 * 1024
 FLASH_TIMEOUT_TRANSCRIPT_LINE_CAP = 5000
 FLASH_TIMEOUT_TRANSCRIPT_BYTE_CAP = 1_000_000
 FLASH_TIMEOUT_LAST_ACTION_CHARS = 200
 FLASH_TRANSCRIPT_SCAN_MAX_FILES = 50
 FLASH_TRANSCRIPT_TAIL_CAP_BYTES = 512 * 1024
+_FLASH_ATTESTATION_POLL_INTERVAL = 0.5
 _FLASH_ATTESTATION_UNAVAILABLE_ERROR = (
     "model attestation transcript was not available after a bounded wait; "
     "an unattested model is never accepted before a workspace write"
@@ -7061,6 +8263,55 @@ _FLASH_ATTESTATION_UNAVAILABLE_ERROR = (
 # worker_execution timed out" -- as opposed to a genuine model-resolution
 # failure such as the CLI not being found at all.
 FLASH_TIMEOUT_FAILURE_KINDS = {"timeout_during_execution", "startup_stall", "timeout"}
+
+_FLASH_PACKAGE_ID_LINE_RE = re.compile(r"Package ID:([^\r\n]*)")
+
+
+class _FlashAttestationIncomplete(Exception):
+    """The bounded scan could not establish an attestation."""
+
+
+def _check_flash_attestation_deadline(deadline: float | None, clock: Callable[[], float]) -> None:
+    if deadline is not None and clock() >= deadline:
+        raise _FlashAttestationIncomplete("scan_inconclusive_deadline")
+
+
+def _first_flash_package_id(content: str) -> str | None:
+    match = _FLASH_PACKAGE_ID_LINE_RE.search(content)
+    return (match.group(1).strip() or None) if match else None
+
+
+def _flash_package_marker_re(package_id: str) -> re.Pattern[str]:
+    """Match `Package ID: <id>` only on an exact identifier boundary."""
+    return re.compile(rf"Package ID:\s*{re.escape(package_id)}(?![A-Za-z0-9_.-])")
+
+
+def _flash_package_tail_re(package_id: str) -> re.Pattern[str]:
+    """Match a bare package id only when not embedded in another identifier."""
+    return re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(package_id)}(?![A-Za-z0-9_.-])")
+
+
+def _extract_first_package_id(first_line: str) -> tuple[str | None, str | None]:
+    """Return the full package id and binding source from the first marker.
+
+    A JSON first record inspects only the first `'Package ID:'` line inside its
+    `content` field (`json_first_occurrence`); a non-JSON legacy line inspects
+    the marker on the raw line (`raw_first_line`).
+    """
+    raw = str(first_line or "")
+    stripped = raw.strip()
+    if not stripped:
+        return None, None
+    if stripped.startswith("{"):
+        try:
+            record = json.loads(stripped)
+        except (ValueError, TypeError):
+            return None, None
+        if isinstance(record, dict):
+            package_id = _first_flash_package_id(str(record.get("content") or ""))
+            return package_id, "json_first_occurrence" if package_id else None
+    package_id = _first_flash_package_id(raw)
+    return package_id, "raw_first_line" if package_id else None
 
 
 def _flash_transcript_path(conversation_id: str, filename: str = "transcript.jsonl") -> Path:
@@ -7081,52 +8332,117 @@ def _read_transcript_tail(path: Path, max_bytes: int = FLASH_TRANSCRIPT_TAIL_CAP
     return chunk.decode("utf-8", errors="replace")
 
 
-def _find_flash_transcript_by_package(work_package_id: str, run_started_at: float) -> str | None:
-    """Locate the unique agy conversation id for a run when agy omitted
-    `conversation_id`, scanning up to the newest 50 `transcript_full.jsonl`
-    files modified at or after `run_started_at` (last 512 KB each).
-
-    Returns the conversation directory name only when exactly one candidate
-    contains `work_package_id`; returns None on zero, multiple, or I/O error.
-    """
+def _find_flash_transcript_by_package_with_diag(
+    work_package_id: str,
+    run_started_at: float,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str | None, dict[str, Any]]:
+    """Locate a likely agy conversation for plan-mode diagnostics. Never raises."""
+    diag: dict[str, Any] = {
+        "candidate_count": 0,
+        "marker_match_count": 0,
+        "tail_match_count": 0,
+        "bound_by": "none",
+        "reason": "transcript_not_found",
+    }
     pid = str(work_package_id or "").strip()
     if not pid:
-        return None
+        return None, diag
     try:
         brain = _antigravity_cli_home() / "brain"
         if not brain.exists():
-            return None
+            return None, diag
         # Allow a sub-millisecond margin so NTFS/float64 mtime rounding does not
         # drop a transcript written immediately after run_started_at.
         cutoff = float(run_started_at) - 1e-4
-        candidates: list[tuple[float, str, Path]] = []
+        candidates: list[tuple[float, str, Path, Path]] = []
         for session_dir in brain.iterdir():
+            _check_flash_attestation_deadline(deadline, clock)
             if not session_dir.is_dir() or session_dir.name == "tempmediaStorage":
                 continue
+            transcript_compact = _flash_transcript_path(session_dir.name, "transcript.jsonl")
             transcript_full = _flash_transcript_path(session_dir.name, "transcript_full.jsonl")
-            try:
-                if not transcript_full.is_file():
+            qualifying_mtimes: list[float] = []
+            for candidate_path in (transcript_compact, transcript_full):
+                try:
+                    if candidate_path.is_file():
+                        mtime = candidate_path.stat().st_mtime
+                        if mtime >= cutoff:
+                            qualifying_mtimes.append(mtime)
+                except OSError:
                     continue
-                mtime = transcript_full.stat().st_mtime
-            except OSError:
+            if not qualifying_mtimes:
                 continue
-            if mtime < cutoff:
-                continue
-            candidates.append((mtime, session_dir.name, transcript_full))
+            candidates.append((max(qualifying_mtimes), session_dir.name, transcript_compact, transcript_full))
         candidates.sort(key=lambda item: item[0], reverse=True)
-        matches: list[str] = []
-        for _mtime, conv_id, transcript_full in candidates[:FLASH_TRANSCRIPT_SCAN_MAX_FILES]:
+        diag["candidate_count"] = len(candidates)
+        if candidates:
+            diag["reason"] = "conversation_unbound"
+
+        tail_re = _flash_package_tail_re(pid)
+        marker_matches: list[tuple[str, str]] = []
+        tail_matches: list[str] = []
+        for _mtime, conv_id, transcript_compact, transcript_full in candidates[:FLASH_TRANSCRIPT_SCAN_MAX_FILES]:
+            _check_flash_attestation_deadline(deadline, clock)
             try:
-                text = _read_transcript_tail(transcript_full, FLASH_TRANSCRIPT_TAIL_CAP_BYTES)
+                target = transcript_compact if transcript_compact.is_file() else transcript_full
+                with target.open("rb") as f:
+                    header = f.readline(FLASH_ATTESTATION_FIRST_LINE_CAP_BYTES + 1)
+                _check_flash_attestation_deadline(deadline, clock)
+                if len(header) > FLASH_ATTESTATION_FIRST_LINE_CAP_BYTES:
+                    diag["reason"] = "header_too_large"
+                    continue
+                first_pkg_id, match_kind = _extract_first_package_id(header.decode("utf-8", errors="replace"))
             except OSError:
                 continue
-            if pid in text:
-                matches.append(conv_id)
-                if len(matches) > 1:
-                    return None
-        return matches[0] if len(matches) == 1 else None
+            if first_pkg_id is not None:
+                if first_pkg_id == pid:
+                    marker_matches.append((conv_id, match_kind or "raw_first_line"))
+                    diag["marker_match_count"] = len(marker_matches)
+                # Candidates naming any Package ID on line 0 never fall back to tail matching.
+                continue
+            try:
+                if transcript_full.is_file():
+                    text = _read_transcript_tail(transcript_full, FLASH_TRANSCRIPT_TAIL_CAP_BYTES)
+                    if tail_re.search(text):
+                        tail_matches.append(conv_id)
+                        diag["tail_match_count"] = len(tail_matches)
+            except OSError:
+                continue
+
+        _check_flash_attestation_deadline(deadline, clock)
+        if len(marker_matches) == 1:
+            conv_id, bound_kind = marker_matches[0]
+            diag["bound_by"] = bound_kind
+            diag["reason"] = None
+            return conv_id, diag
+        if len(marker_matches) >= 2:
+            diag["reason"] = "conversation_ambiguous"
+            return None, diag
+        if len(tail_matches) == 1:
+            diag["bound_by"] = "tail_only"
+            diag["reason"] = None
+            return tail_matches[0], diag
+        return None, diag
+    except _FlashAttestationIncomplete as exc:
+        diag["reason"] = str(exc)
+        return None, diag
     except Exception:
-        return None
+        return None, diag
+
+
+def _find_flash_transcript_by_package(work_package_id: str, run_started_at: float) -> str | None:
+    """Locate the unique agy conversation id for a run when agy omitted
+    `conversation_id`, scanning up to the newest 50 sessions modified at or after
+    `run_started_at`.
+
+    Prefers exact first-line `Package ID: <id>` marker matches over
+    boundary-aware bare-id tail matches in `transcript_full.jsonl`. Never raises.
+    """
+    conv_id, _diag = _find_flash_transcript_by_package_with_diag(work_package_id, run_started_at)
+    return conv_id
 
 
 def _find_flash_timeout_transcript(package_id: str, launched_at: float) -> Path | None:
@@ -7134,14 +8450,16 @@ def _find_flash_timeout_transcript(package_id: str, launched_at: float) -> Path 
 
     Candidate session folders are those modified at or after launch time minus
     a small grace window; the match is confirmed by the transcript's first
-    line naming this exact work package. Returns None when nothing matches --
-    that is a normal outcome (the worker may never have started at all), not
-    an error.
+    line naming this exact work package using the same first-line rules as
+    attestation lookup. Returns None when nothing matches -- that is a normal
+    outcome (the worker may never have started at all), not an error.
     """
+    pid = str(package_id or "").strip()
+    if not pid:
+        return None
     brain = _antigravity_cli_home() / "brain"
     if not brain.exists():
         return None
-    marker = f"Package ID: {package_id}"
     cutoff = launched_at - 5.0
     candidates = sorted(
         (p for p in brain.iterdir() if p.is_dir()),
@@ -7158,8 +8476,9 @@ def _find_flash_timeout_transcript(package_id: str, launched_at: float) -> Path 
         if not transcript.exists():
             continue
         with transcript.open("r", encoding="utf-8", errors="replace") as f:
-            first_line = f.readline(FLASH_TIMEOUT_FIRST_LINE_CAP_BYTES)
-        if marker in first_line:
+            first_line = f.readline(FLASH_ATTESTATION_FIRST_LINE_CAP_BYTES)
+        first_pkg_id, _kind = _extract_first_package_id(first_line)
+        if first_pkg_id == pid:
             return transcript
     return None
 
@@ -7270,6 +8589,234 @@ _ANTIGRAVITY_MODEL_SELECTION_RE = re.compile(
     r"changed setting `Model Selection` from .*? to (?P<display>.+?)\.(?:\s|$|[\"'<\\])",
     re.IGNORECASE,
 )
+_GEMINI_VERSION = r"[0-9]+(?:\.[0-9]+)*"
+_GEMINI_TIER = r"low|medium|high|xhigh"
+# The version is optional: agy dropped it from newer display names and slugs
+# (e.g. gemini-helium-high). An absent version is the empty string in an identity.
+_GEMINI_SLUG_RE = re.compile(rf"gemini-(?:({_GEMINI_VERSION})-)?([a-z]+)-({_GEMINI_TIER})")
+_GEMINI_DISPLAY_RE = re.compile(rf"gemini\s+(?:({_GEMINI_VERSION})\s+)?([a-z]+)\s+\(({_GEMINI_TIER})\)")
+_GEMINI_UNVERSIONED_DISPLAY_RE = re.compile(rf"gemini\s+([a-z]+)\s+\(({_GEMINI_TIER})\)")
+# A catalog observed this long before the package was queued is still accepted.
+_CATALOG_LIVE_MARGIN_SECONDS = 15 * 60
+_USER_SETTINGS_OPEN = "<USER_SETTINGS_CHANGE>"
+_USER_SETTINGS_CLOSE = "</USER_SETTINGS_CHANGE>"
+
+
+def _canonical_gemini_identity(model: str) -> tuple[str, str, str] | None:
+    model = str(model or "").strip().lower()
+    match = _GEMINI_SLUG_RE.fullmatch(model) or _GEMINI_DISPLAY_RE.fullmatch(model)
+    if not match:
+        return None
+    version, family, tier = match.groups()
+    return (version or "", family, tier)
+
+
+def _gemini_slug_from_identity(identity: tuple[str, str, str]) -> str:
+    """Rebuild a slug; an unversioned identity gives gemini-helium-high, never gemini--helium-high."""
+    return "gemini-" + "-".join(part for part in identity if part)
+
+
+def _unversioned_catalog_live(queued_at: float | None) -> bool:
+    """True only when the model catalog was observed live, not a fallback or stale cache.
+
+    Uses antigravity_catalog_status(): catalog_source, catalog_fallback,
+    catalog_stale and catalog_observed_at. The observation must be at or after
+    the package queue time minus 15 minutes (when the queue time is known).
+    """
+    try:
+        status = antigravity_catalog_status()
+    except Exception:  # noqa: BLE001
+        return False
+    if status.get("catalog_fallback") or status.get("catalog_stale"):
+        return False
+    if status.get("catalog_source") in {"bundled_static", "static"}:
+        return False
+    stamp = str(status.get("catalog_observed_at") or "").strip()
+    try:
+        observed = calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, TypeError):
+        return False
+    if queued_at is not None and observed < float(queued_at) - _CATALOG_LIVE_MARGIN_SECONDS:
+        return False
+    return True
+
+
+def _map_unversioned_gemini_display(
+    family: str, tier: str, catalog: list[dict[str, Any]], live_check: Callable[[], bool] | None,
+) -> tuple[str | None, str | None]:
+    """Map 'Gemini <Family> (<Tier>)' to the single catalog id with that family and tier."""
+    if live_check is None or not live_check():
+        raise _FlashAttestationIncomplete("catalog_not_live")
+    ids: dict[str, str] = {}
+    for item in catalog:
+        model_id = str(item.get("id") or "").strip()
+        identity = _canonical_gemini_identity(model_id)
+        if identity is not None and identity[1] == family and identity[2] == tier:
+            ids.setdefault(model_id.lower(), _gemini_slug_from_identity(identity))
+    if not ids:
+        return None, None
+    if len(ids) > 1:
+        raise _FlashAttestationIncomplete("display_ambiguous")
+    return next(iter(ids.values())), "family_tier"
+
+
+def _is_gemini_model(model: str | None) -> bool:
+    return re.match(r"gemini\b", str(model or "").strip(), re.I) is not None
+
+
+def _trailing_user_settings_block(content: str) -> str | None:
+    start = content.rfind(_USER_SETTINGS_OPEN)
+    if start < 0:
+        return None
+    block, closing, trailing = content[start + len(_USER_SETTINGS_OPEN):].partition(_USER_SETTINGS_CLOSE)
+    return None if closing and trailing.strip() else block
+
+
+def _trusted_transcript_content(record: Any) -> str | None:
+    if (
+        isinstance(record, dict)
+        and record.get("source") == "USER_EXPLICIT"
+        and record.get("type") == "USER_INPUT"
+        and not record.get("truncated_fields")
+        and isinstance(record.get("content"), str)
+    ):
+        return record["content"]
+    return None
+
+
+def _cached_antigravity_catalog() -> list[dict[str, Any]]:
+    """Load catalog entries for attestation without triggering live `agy models`."""
+    try:
+        return list(discover_antigravity_models(allow_live=False) or [])
+    except Exception:
+        return []
+
+
+def _map_transcript_model(
+    display: str, catalog: list[dict[str, Any]], *, for_write: bool = False, require_gemini: bool = False,
+    catalog_live_check: Callable[[], bool] | None = None,
+) -> tuple[str | None, str | None]:
+    unversioned = _GEMINI_UNVERSIONED_DISPLAY_RE.fullmatch(" ".join(str(display or "").lower().split()))
+    if unversioned:
+        # Parsed before any exact-display lookup: no short-circuit for this form.
+        return _map_unversioned_gemini_display(
+            unversioned.group(1), unversioned.group(2), catalog, catalog_live_check,
+        )
+    target = normalize_lookup(display)
+    parsed = _canonical_gemini_identity(display)
+    catalog_model = None
+    identity = parsed
+    for item in catalog:
+        if normalize_lookup(item.get("display")) != target:
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id:
+            continue
+        mapped = _canonical_gemini_identity(model_id)
+        if not for_write:
+            if parsed is None or mapped == parsed:
+                return model_id, "catalog"
+            continue
+        if require_gemini or _is_gemini_model(display) or _is_gemini_model(model_id):
+            if mapped is None:
+                continue
+            if identity is not None and identity != mapped:
+                raise _FlashAttestationIncomplete("model_conflict")
+            identity = mapped
+            catalog_model = _gemini_slug_from_identity(mapped)
+        elif catalog_model is None:
+            catalog_model = model_id
+    if catalog_model:
+        return catalog_model, "catalog"
+    if parsed and parsed[0]:
+        return _gemini_slug_from_identity(parsed), "slug"
+    return None, None
+
+
+def _extract_model_from_transcript_lines_with_meta(
+    lines: Iterable[str],
+    *,
+    catalog_live_check: Callable[[], bool] | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Stream transcript lines to extract the latest trusted settings model and metadata."""
+    display: str | None = None
+    plaintext_display: str | None = None
+    saw_json = False
+    started_with_brace: bool | None = None
+    settings_record_found = False
+
+    for raw_line in lines:
+        if started_with_brace is None:
+            lstripped = raw_line.lstrip()
+            if lstripped:
+                started_with_brace = lstripped.startswith("{")
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                record = json.loads(stripped)
+            except (ValueError, TypeError):
+                record = None
+            if isinstance(record, dict):
+                saw_json = True
+                content = _trusted_transcript_content(record)
+                if content is not None:
+                    block = _trailing_user_settings_block(content)
+                    if block is not None:
+                        settings_record_found = True
+                        for match in _ANTIGRAVITY_MODEL_SELECTION_RE.finditer(block):
+                            candidate = match.group("display").strip()
+                            if candidate:
+                                display = candidate
+                continue
+        if not saw_json and plaintext_display is None:
+            match = _ANTIGRAVITY_MODEL_SELECTION_RE.search(raw_line)
+            if match:
+                candidate = match.group("display").strip()
+                if candidate:
+                    plaintext_display = candidate
+
+    if display is None and not saw_json and not started_with_brace and plaintext_display:
+        display = plaintext_display
+        settings_record_found = True
+
+    meta: dict[str, Any] = {
+        "settings_record_found": settings_record_found,
+        "display_name": display,
+        "catalog_size": None,
+        "mapped_id": None,
+        "mapped_by": None,
+    }
+    if not display:
+        return None, meta
+
+    catalog = _cached_antigravity_catalog()
+    live_check = catalog_live_check if catalog_live_check is not None else (lambda: _unversioned_catalog_live(None))
+    meta["catalog_size"] = len(catalog)
+    try:
+        model, mapped_by = _map_transcript_model(
+            display, catalog, catalog_live_check=live_check,
+        )
+    except _FlashAttestationIncomplete as exc:
+        meta["reason"] = str(exc)
+        return None, meta
+    meta.update(mapped_id=model, mapped_by=mapped_by)
+    return model, meta
+
+
+def _extract_model_from_transcript_text_with_meta(text: str) -> tuple[str | None, dict[str, Any]]:
+    """Read the model from agy's OWN settings record only, returning (id, metadata).
+
+    agy writes the selection as a USER_INPUT / USER_EXPLICIT record containing a
+    <USER_SETTINGS_CHANGE> block. File contents a worker reads arrive as MODEL
+    records and can contain the same sentence as test data, so they must never
+    attest a model. The last trusted record wins (the model can change mid-run).
+    Plain-text (non-JSONL) input keeps the legacy first-match behaviour, disabled
+    whenever any line parses as a JSON object.
+    """
+    raw = str(text or "")
+    return _extract_model_from_transcript_lines_with_meta(raw.splitlines(keepends=True))
 
 
 def _extract_model_from_transcript_text(text: str) -> str | None:
@@ -7281,69 +8828,378 @@ def _extract_model_from_transcript_text(text: str) -> str | None:
     attest a model. The last trusted record wins (the model can change mid-run).
     Plain-text (non-JSONL) input keeps the legacy first-match behaviour.
     """
-    raw = str(text or "")
-    display: str | None = None
-    saw_json = False
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
+    model_id, _meta = _extract_model_from_transcript_text_with_meta(text)
+    return model_id
+
+
+def _iter_transcript_file_lines(
+    stream: BinaryIO,
+    max_bytes: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+    *,
+    bound_header: bool = False,
+) -> Iterable[str]:
+    remaining = max_bytes
+    first = True
+    while remaining > 0:
+        _check_flash_attestation_deadline(deadline, clock)
+        read_limit = min(remaining, FLASH_ATTESTATION_FIRST_LINE_CAP_BYTES + 1) if first and bound_header else remaining
+        chunk = stream.readline(read_limit)
+        _check_flash_attestation_deadline(deadline, clock)
+        if not chunk:
+            if first and bound_header:
+                raise _FlashAttestationIncomplete("conversation_unbound")
+            return
+        if first and bound_header and len(chunk) > FLASH_ATTESTATION_FIRST_LINE_CAP_BYTES:
+            raise _FlashAttestationIncomplete("header_too_large")
+        remaining -= len(chunk)
+        if not remaining and stream.read(1):
+            raise _FlashAttestationIncomplete("scan_inconclusive_cap")
+        yield chunk.decode("utf-8", errors="strict" if first and bound_header else "replace")
+        first = False
+    if first and stream.read(1):
+        raise _FlashAttestationIncomplete("scan_inconclusive_cap")
+
+
+def _attest_bound_flash_transcripts(
+    paths: Iterable[Path], package_id: str, require_gemini: bool,
+    deadline: float | None, clock: Callable[[], float], diag: dict[str, Any],
+    queued_at: float | None = None,
+) -> str | None:
+    """Read both logs for the named conversation within one deadline and byte budget."""
+    remaining = FLASH_ATTESTATION_STREAM_CAP_BYTES
+    catalog = None
+    first_model = None
+    later_model = None
+    needs_full_header = False
+    for path in paths:
+        _check_flash_attestation_deadline(deadline, clock)
         try:
-            record = json.loads(line)
-        except (ValueError, TypeError):
+            stream = path.open("rb")
+        except FileNotFoundError:
             continue
-        if not isinstance(record, dict):
-            continue
-        saw_json = True
-        source = str(record.get("source") or "").upper()
-        kind = str(record.get("type") or "").upper()
-        if source != "USER_EXPLICIT" and kind != "USER_INPUT":
-            continue
-        content = str(record.get("content") or "")
-        if "USER_SETTINGS_CHANGE" not in content:
-            continue
-        for match in _ANTIGRAVITY_MODEL_SELECTION_RE.finditer(content):
-            candidate = match.group("display").strip()
-            if candidate:
-                display = candidate
-    if display is None and not saw_json:
-        match = _ANTIGRAVITY_MODEL_SELECTION_RE.search(raw)
-        if match:
-            display = match.group("display").strip() or None
-    if not display:
-        return None
-    target = normalize_lookup(display)
-    for item in discover_antigravity_models():
-        if normalize_lookup(item.get("display")) == target:
-            return str(item.get("id") or "") or None
-    return None
+        with stream:
+            lines = _iter_transcript_file_lines(stream, remaining, deadline, clock, bound_header=True)
+            for index, line in enumerate(lines):
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    record = None
+                content = _trusted_transcript_content(record)
+                if index == 0:
+                    if (
+                        path.name == "transcript.jsonl"
+                        and content is None
+                        and isinstance(record, dict)
+                        and record.get("source") == "USER_EXPLICIT"
+                        and record.get("type") == "USER_INPUT"
+                        and record.get("truncated_fields")
+                        and isinstance(record.get("content"), str)
+                    ):
+                        # The final line may have been cut in the middle of the package ID.
+                        complete_lines = record["content"].rpartition("\n")[0]
+                        compact_package_id = _first_flash_package_id(complete_lines)
+                        if compact_package_id is not None and compact_package_id != package_id:
+                            raise _FlashAttestationIncomplete("conversation_unbound")
+                        needs_full_header = True
+                        break
+                    if content is None or _first_flash_package_id(content) != package_id:
+                        raise _FlashAttestationIncomplete("conversation_unbound")
+                    diag.update(
+                        bound_by="json_first_occurrence_full" if needs_full_header else "json_first_occurrence",
+                        marker_match_count=1,
+                        reason="no_trusted_settings_record",
+                    )
+                    needs_full_header = False
+                block = _trailing_user_settings_block(content) if content is not None else None
+                if block is None:
+                    continue
+                diag["settings_record_found"] = True
+                displays = [match.group("display").strip() for match in _ANTIGRAVITY_MODEL_SELECTION_RE.finditer(block)]
+                for display in displays[-1:] if index == 0 else displays:
+                    if catalog is None:
+                        catalog = _cached_antigravity_catalog()
+                        diag["catalog_size"] = len(catalog)
+                    if index == 0:
+                        diag["display_name"] = display
+                    model, mapped_by = _map_transcript_model(
+                        display, catalog, for_write=True, require_gemini=require_gemini,
+                        catalog_live_check=lambda: _unversioned_catalog_live(queued_at),
+                    )
+                    if model is None:
+                        raise _FlashAttestationIncomplete("display_unmappable")
+                    if index == 0:
+                        if first_model and first_model.casefold() != model.casefold():
+                            raise _FlashAttestationIncomplete("model_conflict")
+                        first_model = model
+                        diag.update(mapped_id=model, mapped_by=mapped_by)
+                    else:
+                        if later_model and later_model.casefold() != model.casefold():
+                            raise _FlashAttestationIncomplete("model_changed_mid_run")
+                        later_model = model
+                    if first_model and later_model and first_model.casefold() != later_model.casefold():
+                        raise _FlashAttestationIncomplete("model_changed_mid_run")
+            remaining -= stream.tell()
+        _check_flash_attestation_deadline(deadline, clock)
+    if needs_full_header:
+        raise _FlashAttestationIncomplete("conversation_unbound")
+    if first_model:
+        diag["reason"] = None
+    return first_model
+
+
+def _attest_flash_model_from_transcript_with_diag(
+    conversation_id: str,
+    *,
+    package_id: str | None = None,
+    require_gemini: bool = False,
+    run_started_at: float | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str | None, dict[str, Any]]:
+    """Recover model id and transcript/mapping diagnostics for a conversation. Never raises."""
+    diag: dict[str, Any] = {
+        "transcript_jsonl_size": None,
+        "transcript_full_jsonl_size": None,
+        "settings_record_found": False,
+        "display_name": None,
+        "catalog_size": None,
+        "mapped_id": None,
+        "mapped_by": None,
+        "reason": "transcript_not_found",
+    }
+    try:
+        transcript = _flash_transcript_path(conversation_id, "transcript.jsonl")
+        transcript_full = _flash_transcript_path(conversation_id, "transcript_full.jsonl")
+        latest_mtime = float("-inf")
+        for target, size_key in (
+            (transcript, "transcript_jsonl_size"),
+            (transcript_full, "transcript_full_jsonl_size"),
+        ):
+            _check_flash_attestation_deadline(deadline, clock)
+            try:
+                info = target.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if package_id is not None:
+                    raise
+                continue
+            diag[size_key] = info.st_size
+            latest_mtime = max(latest_mtime, info.st_mtime)
+
+        if package_id is not None:
+            diag.update(bound_by="none", marker_match_count=0)
+            # Preserve the launch-time freshness check, with the NTFS rounding margin.
+            if run_started_at is not None and latest_mtime < run_started_at - 1e-4:
+                return None, diag
+            model = _attest_bound_flash_transcripts(
+                (transcript, transcript_full), package_id, require_gemini, deadline, clock, diag,
+                queued_at=run_started_at,
+            )
+            return model, diag
+
+        remaining = FLASH_ATTESTATION_STREAM_CAP_BYTES
+        for target in (transcript, transcript_full):
+            _check_flash_attestation_deadline(deadline, clock)
+            if not target.is_file():
+                continue
+            with target.open("rb") as stream:
+                attested, meta = _extract_model_from_transcript_lines_with_meta(
+                    _iter_transcript_file_lines(stream, remaining, deadline, clock),
+                    catalog_live_check=lambda: _unversioned_catalog_live(run_started_at),
+                )
+                remaining -= stream.tell()
+            _check_flash_attestation_deadline(deadline, clock)
+            failure_reason = meta.pop("reason", None)
+            meta["settings_record_found"] |= diag["settings_record_found"]
+            diag.update(meta)
+            if attested is not None:
+                diag["reason"] = None
+                return attested, diag
+            if failure_reason:
+                diag["reason"] = failure_reason
+                break
+            if meta["display_name"]:
+                diag["reason"] = "display_unmappable"
+                break
+            diag["reason"] = "no_trusted_settings_record"
+        return None, diag
+    except _FlashAttestationIncomplete as exc:
+        diag["reason"] = str(exc)
+        return None, diag
+    except (OSError, UnicodeError, RecursionError):
+        diag["reason"] = "conversation_unbound"
+        return None, diag
 
 
 def _attest_flash_model_from_transcript(conversation_id: str) -> str | None:
     """When agy's own JSON omits the model, recover it from its transcript's
     'changed setting `Model Selection` ... to <Display>.' line and map that
     display name to a catalog model id. Best-effort; never raises."""
+    attested, _diag = _attest_flash_model_from_transcript_with_diag(conversation_id)
+    return attested
+
+
+def _format_attestation_log_value(value: Any) -> str:
+    if value is None:
+        return "none"
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    if text == "":
+        return '""'
+    if any(ch.isspace() or ch in "=\"'" for ch in text):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+def _log_flash_attestation_diagnostics(diag: Mapping[str, Any]) -> None:
+    """Write one compact single-line attestation diagnostics record via `log()`. Never raises."""
+    line = (
+        "flash attestation: "
+        f"package_id={_format_attestation_log_value(diag.get('package_id'))} "
+        f"branch={_format_attestation_log_value(diag.get('branch'))} "
+        f"elapsed_seconds={diag.get('elapsed_seconds')} "
+        f"poll_attempts={diag.get('poll_attempts')} "
+        f"candidate_count={diag.get('candidate_count')} "
+        f"marker_match_count={diag.get('marker_match_count')} "
+        f"tail_match_count={diag.get('tail_match_count')} "
+        f"bound_by={_format_attestation_log_value(diag.get('bound_by'))} "
+        f"conversation_id={_format_attestation_log_value(diag.get('conversation_id'))} "
+        f"transcript_jsonl_size={_format_attestation_log_value(diag.get('transcript_jsonl_size'))} "
+        f"transcript_full_jsonl_size={_format_attestation_log_value(diag.get('transcript_full_jsonl_size'))} "
+        f"settings_record_found={str(bool(diag.get('settings_record_found'))).lower()} "
+        f"display_name={_format_attestation_log_value(diag.get('display_name'))} "
+        f"catalog_size={_format_attestation_log_value(diag.get('catalog_size'))} "
+        f"mapped_id={_format_attestation_log_value(diag.get('mapped_id'))} "
+        f"mapped_by={_format_attestation_log_value(diag.get('mapped_by'))} "
+        f"reason={_format_attestation_log_value(diag.get('reason'))}"
+    )
     try:
-        transcript = _flash_transcript_path(conversation_id, "transcript.jsonl")
-        if transcript.exists():
-            with transcript.open("r", encoding="utf-8", errors="replace") as f:
-                attested = _extract_model_from_transcript_text(f.read(FLASH_TIMEOUT_FIRST_LINE_CAP_BYTES))
-            if attested:
-                return attested
-        transcript_full = _flash_transcript_path(conversation_id, "transcript_full.jsonl")
-        if transcript_full.exists():
-            with transcript_full.open("rb") as f:
-                head = f.read(FLASH_TRANSCRIPT_TAIL_CAP_BYTES).decode("utf-8", errors="replace")
-            attested = _extract_model_from_transcript_text(head)
-            if attested:
-                return attested
-            if transcript_full.stat().st_size > FLASH_TRANSCRIPT_TAIL_CAP_BYTES:
-                return _extract_model_from_transcript_text(
-                    _read_transcript_tail(transcript_full, FLASH_TRANSCRIPT_TAIL_CAP_BYTES)
-                )
-        return None
+        log(line)
     except Exception:
-        return None
+        pass
+
+
+def _resolve_flash_attestation(
+    package_id: str,
+    conversation_id: str | None,
+    run_started_at: float,
+    wait_seconds: float | None = None,
+    sleep: Callable[[float], Any] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    backend_model: str | None = None,
+    *,
+    require_bound: bool = False,
+    requested_model: str | None = None,
+) -> tuple[str | None, str | None, dict[str, Any]]:
+    """Resolve Flash model attestation and conversation id with bounded polling.
+
+    Polls every 0.5s up to `wait_seconds` (defaulting to `FLASH_TRANSCRIPT_WAIT_SECONDS`)
+    across both known-conversation and package-search branches, logs one compact
+    diagnostics line via `log()`, and returns `(attested_model_id, conversation_id_used, diagnostics)`.
+    """
+    pid = str(package_id or "").strip()
+    initial_conv = str(conversation_id or "").strip() or None
+    backend = str(backend_model or "").strip() or None
+    if require_bound:
+        branch = "conversation"
+    elif backend:
+        branch = "backend"
+    elif initial_conv:
+        branch = "conversation"
+    else:
+        branch = "package_search"
+
+    diag: dict[str, Any] = {
+        "package_id": pid,
+        "branch": branch,
+        "elapsed_seconds": 0.0,
+        "poll_attempts": 0,
+        "candidate_count": 0,
+        "marker_match_count": 0,
+        "tail_match_count": 0,
+        "bound_by": "none",
+        "conversation_id": initial_conv,
+        "transcript_jsonl_size": None,
+        "transcript_full_jsonl_size": None,
+        "settings_record_found": False,
+        "display_name": None,
+        "catalog_size": None,
+        "mapped_id": None,
+        "mapped_by": None,
+        "reason": "transcript_not_found",
+    }
+    attested_model: str | None = None
+    conv_used: str | None = initial_conv
+    started = float(clock())
+    last_now = started
+    try:
+        if require_bound and not initial_conv:
+            diag["reason"] = "conversation_id_missing"
+        elif require_bound and (
+            initial_conv in {".", ".."} or re.search(r"[\\/:\x00-\x1f]", initial_conv)
+        ):
+            diag["reason"] = "conversation_unbound"
+        elif backend and not require_bound:
+            attested_model = backend
+            diag["mapped_id"] = backend
+            diag["mapped_by"] = "backend"
+            diag["reason"] = None
+            last_now = float(clock())
+        else:
+            bound = float(FLASH_TRANSCRIPT_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+            deadline = started + max(0.0, bound)
+            scan_deadline = deadline if bound > 0.0 else None
+            while True:
+                last_now = float(clock())
+                if diag["poll_attempts"] > 0 and last_now >= deadline:
+                    break
+                diag["poll_attempts"] += 1
+                if initial_conv is None:
+                    conv_used, find_diag = _find_flash_transcript_by_package_with_diag(
+                        pid,
+                        run_started_at,
+                        deadline=scan_deadline,
+                        clock=clock,
+                    )
+                    diag.update(find_diag)
+                diag["conversation_id"] = conv_used
+                if conv_used:
+                    if require_bound:
+                        diag["candidate_count"] = 1
+                    attested, attest_diag = _attest_flash_model_from_transcript_with_diag(
+                        conv_used,
+                        package_id=pid if require_bound else None,
+                        require_gemini=_is_gemini_model(requested_model),
+                        run_started_at=run_started_at,
+                        deadline=scan_deadline,
+                        clock=clock,
+                    )
+                    diag.update(attest_diag)
+                    if attested:
+                        if (
+                            attested_model_conflict(requested_model, attested, require_complete_gemini=True)
+                            or attested_model_conflict(attested, backend, require_complete_gemini=True)
+                        ):
+                            diag["reason"] = "model_conflict"
+                        else:
+                            attested_model = attested
+                last_now = float(clock())
+                remaining = deadline - last_now
+                if require_bound and scan_deadline is not None and last_now >= scan_deadline and attested_model:
+                    attested_model = None
+                    diag["reason"] = "scan_inconclusive_deadline"
+                if attested_model or diag["reason"] in {
+                    "conversation_ambiguous", "model_conflict", "scan_inconclusive_cap", "scan_inconclusive_deadline",
+                    "model_changed_mid_run", "header_too_large", "display_ambiguous", "catalog_not_live",
+                } or remaining <= 1e-9:
+                    break
+                sleep(min(_FLASH_ATTESTATION_POLL_INTERVAL, remaining))
+    finally:
+        diag["elapsed_seconds"] = round(max(0.0, last_now - started), 3)
+        _log_flash_attestation_diagnostics(diag)
+    return attested_model, conv_used, diag
 
 
 
@@ -7591,6 +9447,192 @@ def _flash_commit_apply(
     return report
 
 
+_FLASH_STAGED_PREFIX_RE = re.compile(
+    r"(?:(?:[A-Za-z]:)?(?:[/\\][^\s\"'`<>|*?:/\\]+)+[/\\]|[^\s\"'`<>|*?:/\\]+[/\\])?"
+    r"flash-manifest-[A-Za-z0-9_-]+(?![\w\-])"
+)
+
+
+def _flash_workspace_relative_path(
+    raw_path: Any,
+    staged: Any = None,
+    package: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve a staged, absolute, or relative file path to its workspace-relative POSIX path."""
+    text = str(raw_path or "").strip().strip('"')
+    if not text:
+        return ""
+    roots: list[Path] = []
+    for candidate_root in (
+        getattr(staged, "root", None),
+        getattr(staged, "workspace_root", None),
+        (package or {}).get("workspace_root") if isinstance(package, Mapping) else None,
+    ):
+        if not candidate_root:
+            continue
+        p = Path(str(candidate_root))
+        roots.append(p)
+        try:
+            resolved = p.resolve()
+            if resolved != p:
+                roots.append(resolved)
+        except (OSError, RuntimeError):
+            pass
+
+    norm_text = os.path.normpath(text)
+    norm_case = os.path.normcase(norm_text)
+    for root in roots:
+        root_norm = os.path.normpath(str(root))
+        root_case = os.path.normcase(root_norm)
+        if norm_case == root_case:
+            return "."
+        prefix_case = root_case.rstrip("\\/") + os.sep
+        if norm_case.startswith(prefix_case):
+            rel_part = norm_text[len(root_norm.rstrip("\\/")) + 1 :]
+            return rel_part.replace("\\", "/").lstrip("./")
+        try:
+            candidate_path = Path(norm_text)
+            if candidate_path.is_absolute():
+                rel = candidate_path.resolve().relative_to(root.resolve())
+                return rel.as_posix()
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    staged_match = re.search(
+        r"(?:^|[/\\])flash-manifest-[A-Za-z0-9_-]+[/\\](.+)$", text
+    )
+    if staged_match:
+        return staged_match.group(1).replace("\\", "/").lstrip("./")
+    return text.replace("\\", "/").lstrip("./")
+
+
+def _remap_staged_paths_in_text(
+    text: str,
+    staged: Any = None,
+    package: Mapping[str, Any] | None = None,
+) -> str:
+    """Map staged temp directory paths (flash-manifest-*) back to the real workspace path."""
+    if not isinstance(text, str) or not text:
+        return text
+    workspace_raw = getattr(staged, "workspace_root", None) or (
+        (package or {}).get("workspace_root") if isinstance(package, Mapping) else None
+    )
+    if not workspace_raw:
+        return text
+    workspace_root = Path(str(workspace_raw))
+    try:
+        workspace_norm = Path(os.path.normpath(str(workspace_root)))
+    except (OSError, ValueError):
+        workspace_norm = workspace_root
+
+    staged_root = getattr(staged, "root", None)
+    variants: set[str] = set()
+    if staged_root:
+        base = Path(str(staged_root))
+        variants.add(str(base))
+        variants.add(base.as_posix())
+        try:
+            resolved = base.resolve()
+            variants.add(str(resolved))
+            variants.add(resolved.as_posix())
+        except (OSError, RuntimeError):
+            pass
+    variants.discard("")
+
+    def _ws_replacement(match: re.Match[str], full_text: str) -> str:
+        matched = match.group(0)
+        next_ch = full_text[match.end() : match.end() + 1]
+        use_posix = ("/" in matched and "\\" not in matched) or next_ch == "/"
+        return workspace_norm.as_posix() if use_posix else str(workspace_norm)
+
+    result = text
+    if variants:
+        ordered = sorted(variants, key=len, reverse=True)
+        root_re = re.compile(
+            r"(?:" + "|".join(re.escape(v) for v in ordered) + r")(?![\w\-])",
+            re.IGNORECASE,
+        )
+        result = root_re.sub(lambda m: _ws_replacement(m, result), result)
+
+    if "flash-manifest-" in result:
+        result = _FLASH_STAGED_PREFIX_RE.sub(lambda m: _ws_replacement(m, result), result)
+    return result
+
+
+def _backfill_flash_implementation_result(
+    structured: dict[str, Any],
+    staged: Any = None,
+    staging_changes: Mapping[str, Any] | None = None,
+    apply_report: Mapping[str, Any] | None = None,
+    package: Mapping[str, Any] | None = None,
+) -> None:
+    """Backfill files_changed from apply_report/collect_changes and remap summary temp paths."""
+    if not isinstance(structured, dict):
+        return
+    if isinstance(structured.get("summary"), str):
+        structured["summary"] = _remap_staged_paths_in_text(
+            structured["summary"], staged, package
+        )
+
+    created_keys: set[str] = set()
+    for rel in (staging_changes or {}).get("created") or []:
+        key = _normalized_path_for_scope(_flash_workspace_relative_path(rel, staged, package))
+        if key:
+            created_keys.add(key)
+    for rel in getattr(staged, "create_targets", None) or {}:
+        key = _normalized_path_for_scope(str(rel))
+        if key:
+            created_keys.add(key)
+    if isinstance(apply_report, Mapping):
+        for raw in apply_report.get("created") or []:
+            key = _normalized_path_for_scope(_flash_workspace_relative_path(raw, staged, package))
+            if key:
+                created_keys.add(key)
+
+    merged: dict[str, dict[str, str]] = {}
+    for item in structured.get("files_changed") or []:
+        if not isinstance(item, Mapping):
+            continue
+        raw_path = str(item.get("path") or "").strip()
+        if not raw_path:
+            continue
+        rel = _flash_workspace_relative_path(raw_path, staged, package)
+        key = _normalized_path_for_scope(rel)
+        if not key:
+            continue
+        change = str(item.get("change") or "").strip()
+        if key in merged:
+            if change and not merged[key]["change"]:
+                merged[key]["change"] = change
+            continue
+        merged[key] = {"path": rel, "change": change}
+
+    if isinstance(apply_report, Mapping):
+        applied_items: list[tuple[str, str | None]] = []
+        for raw in list(apply_report.get("applied") or []) + list(apply_report.get("affected_files") or []):
+            applied_items.append((str(raw), None))
+        if not apply_report.get("refused"):
+            for raw in apply_report.get("created") or []:
+                applied_items.append((str(raw), "created"))
+            for raw in apply_report.get("modified") or []:
+                applied_items.append((str(raw), "modified"))
+        for raw, explicit_kind in applied_items:
+            if not str(raw or "").strip():
+                continue
+            rel = _flash_workspace_relative_path(raw, staged, package)
+            key = _normalized_path_for_scope(rel)
+            if not key:
+                continue
+            kind = explicit_kind or ("created" if key in created_keys else "modified")
+            if key in merged:
+                if not merged[key]["change"]:
+                    merged[key]["change"] = kind
+            else:
+                merged[key] = {"path": rel, "change": kind}
+
+    structured["files_changed"] = list(merged.values())
+
+
 def _wait_for_flash_transcript(conversation_id: str, wait_seconds: float | None = None) -> bool:
     """agy has already exited, but its transcript may not be flushed yet. Wait a
     short, bounded time for it to exist and be non-empty."""
@@ -7694,6 +9736,31 @@ def consult_antigravity_cli(
     work_package: dict[str, Any] | None = None,
     timeout_meta_out: dict[str, Any] | None = None,
     run_token: str | None = None,
+    async_worker: bool = False,
+) -> str:
+    """Run one bounded Antigravity CLI package in a disposable staging copy."""
+    run_token = str(run_token or "").strip() or uuid.uuid4().hex
+    if timeout_meta_out is not None:
+        timeout_meta_out.pop("failure_kind", None)
+        timeout_meta_out.pop("outcome", None)
+    return _consult_antigravity_cli_once(
+        project, prompt, mode, model_name, effort, timeout, work_package,
+        timeout_meta_out=timeout_meta_out, run_token=run_token,
+        async_worker=async_worker,
+    )
+
+
+def _consult_antigravity_cli_once(
+    project: str | None,
+    prompt: str,
+    mode: str = "plan",
+    model_name: str | None = None,
+    effort: str | None = None,
+    timeout: int = SYNC_CONSULT_TIMEOUT_SECONDS,
+    work_package: dict[str, Any] | None = None,
+    timeout_meta_out: dict[str, Any] | None = None,
+    run_token: str | None = None,
+    async_worker: bool = False,
 ) -> str:
     run_token = str(run_token or "").strip() or uuid.uuid4().hex
     config = load_config()
@@ -7765,6 +9832,12 @@ def consult_antigravity_cli(
     # It is acceptable ONLY because the worker is confined below to a disposable copy of
     # the package -- it never sees, and cannot damage, the real tree.
     command.append("--dangerously-skip-permissions")
+    worker_prompt = sanitize_flash_workhorse_prompt(prompt)
+    if implementation_mode:
+        worker_prompt = flash_manifest.remap_to_staged(worker_prompt, staged)
+    worker_prompt += flash_manifest.prompt_appendix(staged, real_table=implementation_mode)
+    # Preserve caller spelling, but escape the '<' of both settings tag prefixes.
+    worker_prompt = re.sub(r"<(?=/?USER_SETTINGS_CHANGE)", "&lt;", worker_prompt, flags=re.I)
     command.extend(
         [
             "--output-format",
@@ -7774,12 +9847,7 @@ def consult_antigravity_cli(
             "--print-timeout",
             f"{int(timeout)}s",
             "--print",
-            (
-                flash_manifest.remap_to_staged(sanitize_flash_workhorse_prompt(prompt), staged)
-                if implementation_mode
-                else sanitize_flash_workhorse_prompt(prompt)
-            )
-            + flash_manifest.prompt_appendix(staged, real_table=implementation_mode),
+            worker_prompt,
         ]
     )
     apply_report: dict[str, Any] | None = None
@@ -7800,6 +9868,7 @@ def consult_antigravity_cli(
             }
         )
     pre_failure: dict[str, Any] | None = None
+    blocked_unattested = False
     attested_model: str | None = None
     attestation_source = "none"
     conversation_id: Any = None
@@ -7867,54 +9936,72 @@ def consult_antigravity_cli(
                         pre_failure = {"kind": "validation", "errors": validation_errors}
             if pre_failure is None:
                 backend_model = outer.get("model") or outer.get("model_id") or None
-                attested_model = backend_model
-                attestation_source = "backend" if backend_model else "none"
-                conversation_id = str(outer.get("conversation_id") or "").strip() or None
-                if not attested_model and conversation_id:
-                    if implementation_mode and model_name and not _wait_for_flash_transcript(str(conversation_id)):
-                        pre_failure = {
-                            "kind": "attestation_unavailable",
-                            "errors": [_FLASH_ATTESTATION_UNAVAILABLE_ERROR],
-                        }
-                    else:
-                        transcript_attested = _attest_flash_model_from_transcript(str(conversation_id))
-                        if transcript_attested:
-                            attested_model = transcript_attested
-                            attestation_source = "transcript"
-                        elif implementation_mode and model_name:
-                            # The transcript exists but names no model: still unattested,
-                            # so nothing may be written back.
+                outer_conversation_id = outer.get("conversation_id")
+                initial_conversation_id = (
+                    str(outer_conversation_id or "").strip() or None
+                    if not implementation_mode or isinstance(outer_conversation_id, str)
+                    else None
+                )
+                # This gate guards against wrong-model execution. The owner-level
+                # agy process can rewrite its transcripts and the real workspace.
+                attested_model, resolved_conversation_id, _attest_diag = _resolve_flash_attestation(
+                    package_id,
+                    initial_conversation_id,
+                    run_started_at,
+                    # Poll only where a miss refuses the package; plan-mode runs keep one pass.
+                    wait_seconds=None if implementation_mode else 0.0,
+                    backend_model=backend_model,
+                    require_bound=implementation_mode,
+                    requested_model=model_name,
+                )
+                conversation_id = resolved_conversation_id or initial_conversation_id
+                if attested_model:
+                    attestation_source = "backend" if _attest_diag["mapped_by"] == "backend" else "transcript"
+                else:
+                    attestation_source = "none"
+                    if implementation_mode:
+                        reason = _attest_diag["reason"]
+                        if (
+                            structured is not None
+                            and structured.get("status") != "completed"
+                            and structured.get("files_changed") == []
+                            and staging_changes is not None
+                            and not any(staging_changes.values())
+                        ):
+                            blocked_unattested = True
+                            caveats.append({"code": "model_unattested", "detail": reason})
+                        else:
                             pre_failure = {
-                                "kind": "attestation_unavailable",
-                                "errors": [_FLASH_ATTESTATION_UNAVAILABLE_ERROR],
+                                "kind": "attestation" if reason == "model_conflict" else "attestation_unavailable",
+                                "errors": [_FLASH_ATTESTATION_UNAVAILABLE_ERROR, reason],
                             }
-                elif not attested_model and not conversation_id:
-                    matched_conversation_id = _find_flash_transcript_by_package(package_id, run_started_at)
-                    if matched_conversation_id:
-                        conversation_id = matched_conversation_id
-                        transcript_attested = _attest_flash_model_from_transcript(matched_conversation_id)
-                        if transcript_attested:
-                            attested_model = transcript_attested
-                            attestation_source = "transcript"
-                    if not attested_model:
-                        if implementation_mode and model_name:
+                    elif not implementation_mode:
+                        reason = _attest_diag.get("reason")
+                        if reason == "model_conflict":
+                            conflict_detail = (
+                                attested_model_conflict(model_name, _attest_diag.get("mapped_id"), require_complete_gemini=True)
+                                or attested_model_conflict(_attest_diag.get("mapped_id"), backend_model, require_complete_gemini=True)
+                            )
                             pre_failure = {
-                                "kind": "attestation_unavailable",
-                                "errors": [_FLASH_ATTESTATION_UNAVAILABLE_ERROR],
+                                "kind": "attestation",
+                                "errors": [conflict_detail] if conflict_detail else [_FLASH_ATTESTATION_UNAVAILABLE_ERROR, reason],
                             }
-                        elif not implementation_mode:
+                        elif reason in {"catalog_not_live", "display_ambiguous"}:
+                            # Read-only work is kept but not attested: it returns with gaps.
+                            caveats.append({"code": "model_unattested", "detail": reason})
+                        elif not initial_conversation_id:
                             caveats.append(
                                 {
                                     "code": "model_unattested",
                                     "detail": (
                                         "agy returned no conversation id and the matched transcript did not attest a model"
-                                        if matched_conversation_id
+                                        if resolved_conversation_id
                                         else "agy returned no conversation id and no transcript matched this package"
                                     ),
                                 }
                             )
-            if pre_failure is None:
-                conflict = attested_model_conflict(model_name, attested_model)
+            if pre_failure is None and not implementation_mode:
+                conflict = attested_model_conflict(model_name, attested_model, require_complete_gemini=True)
                 if conflict:
                     pre_failure = {"kind": "attestation", "errors": [conflict]}
             if not implementation_mode and stage_repo and pre_failure is None and staging_changes is not None:
@@ -7938,13 +10025,21 @@ def consult_antigravity_cli(
                         "refused": False,
                         "skipped": True,
                         "reasons": [
-                            f"worker status is {(structured or {}).get('status')}; edits are quarantined, never applied"
+                            (
+                                "model attestation failed; nothing was written back"
+                                if blocked_unattested
+                                else f"worker status is {(structured or {}).get('status')}; edits are quarantined, never applied"
+                            )
                         ],
                         "integrity": "verified",
                     }
                 else:
                     candidates = [str(t) for _rel, _src, t in flash_manifest.planned_targets(staged, staging_changes)]
                     apply_report = _flash_commit_apply(staged, staging_changes, package_id, candidates, run_token)
+            if implementation_mode and isinstance(structured, dict):
+                _backfill_flash_implementation_result(
+                    structured, staged, staging_changes, apply_report, package
+                )
     finally:
         # The staging tree outlives the apply on purpose and is removed only now.
         shutil.rmtree(staged.root, ignore_errors=True)
@@ -8015,7 +10110,10 @@ def consult_antigravity_cli(
                                      ["agy timed out"], salvage=salvage)
                 if salvage and salvage.get("files") else None
             )
-            return consult_timeout_message("Antigravity CLI", timeout, stdout) + _quarantine_suffix(timeout_quarantine)
+            return (
+                consult_timeout_message("Antigravity CLI", timeout, stdout, async_worker=async_worker)
+                + _quarantine_suffix(timeout_quarantine)
+            )
         if code != 0:
             exit_quarantine = (
                 _quarantine_rejected(package.get("package_id"), stdout, stderr, None,
@@ -8061,7 +10159,7 @@ def consult_antigravity_cli(
             demoted_worker_status = "completed_with_caveats"
         if worker_reported_status == "completed":
             disposition = "accepted_with_caveats" if caveats else "accepted"
-        elif worker_reported_status == "blocked":
+        elif blocked_unattested or worker_reported_status == "blocked":
             disposition = "blocked"
         else:
             disposition = "rejected"
@@ -8381,7 +10479,7 @@ def _collect_flash_salvage(staged: Any, changes: dict[str, Any]) -> dict[str, An
             continue
         files[rel] = new_bytes
         try:
-            old_text = real.read_text(encoding="utf-8", errors="replace") if real.exists() else ""
+            old_text = real.read_bytes().decode("utf-8", errors="replace") if real.exists() else ""
         except OSError:
             old_text = ""
         new_text = new_bytes.decode("utf-8", errors="replace")
@@ -8472,6 +10570,37 @@ def _response_has_weak_answers(response: str) -> bool:
     return isinstance(payload, dict) and bool(payload.get("weak_answers"))
 
 
+_GAP_DOWNGRADE_CAVEAT_CODES = frozenset({
+    "completed_with_ambiguities",
+    "scope_gaps_coverage_mismatch",
+})
+
+
+def _response_has_gap_caveats(response: str) -> bool:
+    head = str(response or "").lstrip()
+    if not head.startswith("{") or '"caveats"' not in head:
+        return False
+    try:
+        payload = json.loads(head)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    caveats = payload.get("caveats") if isinstance(payload, dict) else None
+    if not isinstance(caveats, list):
+        return False
+    return any(
+        isinstance(item, dict) and item.get("code") in _GAP_DOWNGRADE_CAVEAT_CODES
+        for item in caveats
+    )
+
+
+def _structured_has_research_ambiguities(structured: Any) -> bool:
+    if not isinstance(structured, dict):
+        return False
+    coverage = structured.get("research_coverage")
+    ambiguities = structured.get("ambiguities")
+    return isinstance(coverage, list) and bool(coverage) and isinstance(ambiguities, list) and bool(ambiguities)
+
+
 def _structured_has_single_probe_research(structured: Any) -> bool:
     coverage = structured.get("research_coverage") if isinstance(structured, dict) else None
     if not isinstance(coverage, list):
@@ -8532,10 +10661,12 @@ def classify_flash_outcome(
             _scope_gaps_of(structured)
             or _response_has_weak_answers(text)
             or _structured_has_single_probe_research(structured)
+            or _structured_has_research_ambiguities(structured)
+            or _response_has_gap_caveats(text)
         ):
             return FLASH_OUTCOME_WITH_GAPS
         return FLASH_OUTCOME_CREDITABLE
-    if worker_status == "blocked":
+    if status == "blocked" or worker_status == "blocked":
         return "blocked"
     if worker_status == "failed":
         return "failed_pre_mutation"
@@ -8719,22 +10850,22 @@ def _model_identity_tokens(name: str) -> set[str]:
     return tokens
 
 
-def attested_model_conflict(requested: str | None, attested: str | None) -> str | None:
-    """A message when the backend demonstrably ran a DIFFERENT model than requested.
-
-    Deliberately one-sided. A backend that reports no model at all is recorded as
-    'attestation: none' and left for the brain to judge — failing closed there would
-    brick every dispatch on an `agy` build that omits the field. Only a positive
-    conflict (both sides known, identities incompatible) is rejected, which is the
-    case that would otherwise let a silent downgrade pass as a Flash-High result."""
+def attested_model_conflict(
+    requested: str | None, attested: str | None, *, require_complete_gemini: bool = False,
+) -> str | None:
+    """Check complete Gemini identities, with the legacy comparison for other ids."""
     if not requested or not attested:
         return None
-    want = _model_identity_tokens(requested)
-    got = _model_identity_tokens(attested)
-    if not want or not got:
-        return None
-    if want <= got or got <= want:
-        return None
+    req_identity = _canonical_gemini_identity(requested)
+    att_identity = _canonical_gemini_identity(attested)
+    if (req_identity and att_identity) or (require_complete_gemini and _is_gemini_model(requested)):
+        if req_identity is not None and req_identity == att_identity:
+            return None
+    else:
+        want = _model_identity_tokens(requested)
+        got = _model_identity_tokens(attested)
+        if not want or not got or want <= got or got <= want:
+            return None
     return (
         f"requested model {requested!r} but the backend attested {attested!r}; "
         "a resolved-model mismatch is never accepted as a completed package."
@@ -8811,6 +10942,11 @@ def store_consultation(
     started_at: str,
     request_id: str | None = None,
     receipt_meta: dict[str, Any] | None = None,
+    *,
+    work_package_id: str | None = None,
+    effort: str | None = None,
+    title: str | None = None,
+    complexity: str | None = None,
 ) -> None:
     init_db()
     branch = run_git(project_info.root_path, ["rev-parse", "--abbrev-ref", "HEAD"])
@@ -8822,8 +10958,8 @@ def store_consultation(
             INSERT INTO consultations (
                 project, root_path, branch, commit_sha, caller, consulted_model,
                 mode, prompt, response, status, error, started_at, finished_at,
-                request_id, receipt_meta
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                request_id, receipt_meta, work_package_id, effort, title, complexity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_info.name,
@@ -8841,6 +10977,10 @@ def store_consultation(
                 utc_now(),
                 request_id,
                 json.dumps(receipt_meta, ensure_ascii=False) if receipt_meta else None,
+                work_package_id,
+                effort,
+                scrub_surrogates(title),
+                complexity,
             ),
         )
 
@@ -8907,6 +11047,37 @@ def _await_codex_row(request_id: str, timeout_seconds: int | None = None) -> dic
         time.sleep(min(1.0, remaining))
 
 
+def _normalize_codex_response_and_ref(
+    response: Any,
+    existing_ref: str | None,
+    project: str | None,
+    topic: str | None,
+    source: str,
+    *,
+    redact: bool = False,
+) -> tuple[Any, str | None]:
+    if not isinstance(response, str) or not response:
+        return response, existing_ref
+    extracted, is_stream = _extract_codex_message_from_raw(response)
+    if not is_stream:
+        return response, existing_ref
+    ref = existing_ref
+    if not ref:
+        try:
+            ref = store_shared_context(
+                project,
+                topic,
+                response,
+                source,
+                "codex_event_stream",
+                None,
+                redact=redact,
+            ).get("ref")
+        except Exception as exc:  # noqa: BLE001
+            log(f"codex raw stream stash failed for {source}: {exc}")
+    return extracted, ref
+
+
 def _format_terminal_inline_payload(table: str, row: dict[str, Any], rid: str) -> dict[str, Any]:
     if table == "flash_requests":
         res = _flash_request_result(row)
@@ -8915,9 +11086,21 @@ def _format_terminal_inline_payload(table: str, row: dict[str, Any], rid: str) -
         return res
 
     response = row.get("response")
+    raw_stream_ref = row.get("response_ref")
     state = canonical_request_state(row.get("status"))
+    if table == "codex_requests" and response:
+        response, raw_stream_ref = _normalize_codex_response_and_ref(
+            response,
+            raw_stream_ref,
+            row.get("project"),
+            row.get("topic"),
+            f"codex_stream:{rid}",
+            redact=(state != "completed"),
+        )
     status = "ok" if state == "completed" and not str(response or "").startswith(CONSULT_FAILURE_PREFIXES) else "error"
     error = row.get("error") or (response if status == "error" else None)
+    if table == "codex_requests" and isinstance(error, str) and _is_codex_raw_stream(error):
+        error = str(response or "")
 
     actual_model = None
     actual_effort = None
@@ -8959,6 +11142,9 @@ def _format_terminal_inline_payload(table: str, row: dict[str, Any], rid: str) -
         "answered": bool(response),
         "completed_at": row.get("completed_at"),
     }
+    if raw_stream_ref:
+        result["raw_stream_ref"] = raw_stream_ref
+        result["response_ref"] = raw_stream_ref
     if error:
         result["error"] = error
     return result
@@ -9043,14 +11229,23 @@ def _run_codex_consult(
     token_budget: int | None,
     outbound_reviewed: bool = False,
     async_requested: bool = False,
+    *,
+    work_package_id: str | None = None,
+    title: str | None = None,
+    complexity: str | None = None,
+    max_response_chars: Any = None,
+    workspace_root: str | None = None,
 ) -> dict[str, Any]:
     """Run a Codex consult through the unified ledger+worker path instead of a blocking
     subprocess. Queues the request (which spawns the detached worker), then routes by effort:
     efforts that fit the sync window are polled and returned INLINE if they finish; max/xhigh
     (which routinely overrun it) return a pending request_id up front without blocking. Either
     way the worker records the answer, so the work is never discarded or its effort lowered."""
+    ws_root = _existing_workspace_root(workspace_root)
+    queue_project = project_info.name if ws_root is not None else project_info.root_path
+    queue_kw: dict[str, Any] = {"workspace_root": ws_root} if ws_root is not None else {}
     queued = queue_codex_request(
-        project_info.root_path,
+        queue_project,
         prompt,
         topic_arg,
         resolved_model,
@@ -9061,6 +11256,11 @@ def _run_codex_consult(
         True,
         mode=mode,
         outbound_reviewed=outbound_reviewed,
+        work_package_id=work_package_id,
+        title=title,
+        complexity=complexity,
+        max_response_chars=max_response_chars,
+        **queue_kw,
     )
     rid = queued.get("id")
     worker = queued.get("async_worker") or {}
@@ -9078,9 +11278,18 @@ def _run_codex_consult(
         row = _refresh_stale_codex_request("codex_requests", found[1]) if found else None
     response = (row or {}).get("response")
     if response:
+        raw_stream_ref = (row or {}).get("response_ref")
+        response, raw_stream_ref = _normalize_codex_response_and_ref(
+            response,
+            raw_stream_ref,
+            project_info.name,
+            topic_arg,
+            f"codex_stream:{rid}",
+            redact=str(response).startswith(CONSULT_FAILURE_PREFIXES),
+        )
         actual_model, actual_effort = _parse_codex_responder_model((row or {}).get("responder_model"))
         model_attested = codex_model_attested(resolved_model, actual_model) if resolved_model else True
-        return {
+        outcome_payload = {
             "pending": False,
             "response": response,
             "responder_model": (row or {}).get("responder_model"),
@@ -9091,6 +11300,9 @@ def _run_codex_consult(
             "actual_effort": actual_effort,
             "model_attested": model_attested,
         }
+        if raw_stream_ref:
+            outcome_payload["raw_stream_ref"] = raw_stream_ref
+        return outcome_payload
     state = canonical_request_state((row or {}).get("status")) if row else "queued"
     model_label = (f"codex:{resolved_model}" if resolved_model else "codex") + (f" [{effort}]" if effort else "")
     if async_requested:
@@ -9158,14 +11370,20 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
     requested_effort = args.get("effort") or args.get("reasoning_effort")
     model_policy = None
     decision_orchestrated = args.get("_decision_internal_token") is _DECISION_INTERNAL_TOKEN
+    mix_orchestrated = args.get("_mix_internal_token") is _MIX_INTERNAL_TOKEN
+    attribution = {
+        "work_package_id": str(args.get("work_package_id") or "").strip() or None,
+        "title": args.get("title") if decision_orchestrated else None,
+        "complexity": args.get("complexity") if decision_orchestrated else None,
+    } if model in {"codex", "claude"} else {}
     if model == "codex":
-        if not decision_orchestrated:
+        if not decision_orchestrated and not mix_orchestrated:
             enforce_native_first_broker_fallback(args, "codex")
         requested_model, requested_effort, model_policy = apply_codex_model_policy(
             args, prompt, task_kind, requested_model, requested_effort
         )
     elif model == "claude":
-        if not decision_orchestrated:
+        if not decision_orchestrated and not mix_orchestrated:
             enforce_native_first_broker_fallback(args, "claude")
         requested_model, requested_effort, model_policy = apply_claude_model_policy(
             args, requested_model, requested_effort
@@ -9218,6 +11436,14 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
         else bounded_sync_timeout(args.get("timeout_seconds"))
     )
     project_info = resolve_project(str(project_arg) if project_arg is not None else None)
+    ws_root = _existing_workspace_root(args.get("workspace_root")) if model == "codex" else None
+    if ws_root is not None:
+        base_name = (
+            project_info.name
+            if str(project_arg or "").strip()
+            else resolve_project(ws_root).name
+        )
+        project_info = ProjectInfo(base_name, ws_root)
     flash_package = None
     if model == "antigravity":
         flash_package_kind = "implementation" if normalize_lookup(mode) in {
@@ -9254,7 +11480,25 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
                 effort=effort,
                 cli_model=resolved_model,
                 mode=mode,
+                **attribution,
             )
+            if args.get("_no_inline_wait_token") is _NO_INLINE_WAIT_TOKEN:
+                return {
+                    "status": "pending",
+                    "async": True,
+                    "request_id": queued["id"],
+                    "id": queued["id"],
+                    "state": queued.get("status"),
+                    "async_worker": queued.get("async_worker"),
+                    "requested_model": resolved_model,
+                    "requested_effort": effort,
+                    "poll": {
+                        "tool": "request_result",
+                        "request_id": queued["id"],
+                        "wait_seconds": 180,
+                    },
+                    "note": "Queued for asynchronous execution. Poll request_result until terminal.",
+                }
             return await_inline_request(queued["id"], timeout_seconds)
     elif model == "gemini":
         raw_kind = str(args.get("task_kind") or "").strip().lower()
@@ -9287,21 +11531,27 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
         claude_initial_model = None
         claude_attempted_models: tuple[str, ...] = ()
         claude_fallback_reason = None
+        claude_usage: dict[str, int] | None = None
         codex_requested_model = None
         codex_actual_model = None
         codex_requested_effort = None
         codex_actual_effort = None
         codex_model_attested_ok = None
+        codex_raw_stream_ref = None
         antigravity_envelope = None
         antigravity_structured = None
         flash_elapsed_seconds = None
         flash_timeout_meta: dict[str, Any] = {}
         if model == "codex":
+            codex_ws_kw: dict[str, Any] = {"workspace_root": ws_root} if ws_root is not None else {}
             codex_outcome = _run_codex_consult(
                 project_info, prompt, mode, resolved_model, effort,
                 timeout_seconds, topic_arg, task_kind, token_budget,
                 outbound_reviewed=truthy(args.get("outbound_reviewed")),
                 async_requested=truthy(args.get("async")),
+                max_response_chars=args.get("max_response_chars"),
+                **attribution,
+                **codex_ws_kw,
             )
             if codex_outcome.get("pending"):
                 return codex_outcome["payload"]
@@ -9312,6 +11562,7 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
             codex_requested_effort = codex_outcome.get("requested_effort")
             codex_actual_effort = codex_outcome.get("actual_effort")
             codex_model_attested_ok = codex_outcome.get("model_attested")
+            codex_raw_stream_ref = codex_outcome.get("raw_stream_ref")
             already_stored = True
         elif model == "claude":
             claude_workspace = None
@@ -9325,6 +11576,7 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
             claude_initial_model = claude_result.initial_model
             claude_attempted_models = claude_result.attempted_models
             claude_fallback_reason = claude_result.fallback_reason
+            claude_usage = claude_result.usage
             # Never fall back to the requested alias/model when the actual model can't be
             # confirmed -- that would silently misreport an unverified responder as attested.
             responder_model = f"claude:{claude_actual_model}" if claude_actual_model else "claude:unverified"
@@ -9333,6 +11585,7 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
             response = consult_antigravity_cli(
                 project_info.root_path, prompt, mode, resolved_model, effort, timeout_seconds,
                 flash_package, timeout_meta_out=flash_timeout_meta, run_token=flash_run_token,
+                async_worker=flash_async_worker,
             )
             flash_elapsed_seconds = round(max(0.0, time.monotonic() - flash_call_started), 3)
             if not response.startswith(CONSULT_FAILURE_PREFIXES):
@@ -9359,8 +11612,10 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
         status = "error" if response.startswith(CONSULT_FAILURE_PREFIXES) else "ok"
         if status == "ok" and model == "antigravity" and isinstance(antigravity_structured, dict):
             worker_status = antigravity_structured.get("status")
-            if worker_status in {"blocked", "failed"}:
-                status = worker_status
+            if antigravity_envelope.get("disposition") == "blocked" or worker_status == "blocked":
+                status = "blocked"
+            elif worker_status == "failed":
+                status = "failed"
         if (
             model == "antigravity"
             and isinstance(antigravity_envelope, dict)
@@ -9406,18 +11661,24 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
                     if model == "antigravity"
                     else None
                 ),
+                effort=effort if attribution else None,
+                **attribution,
             )
         max_response_chars = max(800, min(int(args.get("max_response_chars") or DEFAULT_CONSULT_RESPONSE_CHARS), MAX_CONSULT_RESPONSE_CHARS))
         response_ref = None
+        response_ref_truncated = False
         response_payload = response
         response_truncated = False
         redact_response = status != "ok"
-        if len(response or "") > max_response_chars:
+        if (
+            not flash_async_worker
+            and not (model == "antigravity" and isinstance(antigravity_structured, dict))
+            and len(response or "") > max_response_chars
+        ):
             response_truncated = True
             stored_response = _pretty_json_if_valid(response) if redact_response else response
-            response_payload = truncate_preserving_structure(stored_response, max_response_chars, redact=redact_response)
             try:
-                response_ref = store_shared_context(
+                stored_ctx = store_shared_context(
                     project_info.name,
                     topic_arg,
                     _pretty_json_if_valid(response),
@@ -9425,9 +11686,13 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
                     "consultation_response",
                     max_response_chars,
                     redact=redact_response,
-                ).get("ref")
+                )
+                response_ref = stored_ctx.get("ref")
+                response_ref_truncated = bool(stored_ctx.get("response_ref_truncated"))
             except Exception as exc:  # noqa: BLE001
                 log(f"consult response stash failed: {exc}")
+            if response_ref:
+                response_payload = truncate_preserving_structure(stored_response, max_response_chars, redact=redact_response)
         result = {
             "project": project_info.name,
             "root_path": project_info.root_path,
@@ -9445,12 +11710,17 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
             result["attempted_models"] = list(claude_attempted_models)
             if claude_fallback_reason:
                 result["fallback_reason"] = claude_fallback_reason
+            if claude_usage:
+                result["usage"] = dict(claude_usage)
         if model == "codex":
             result["requested_model"] = codex_requested_model
             result["actual_model"] = codex_actual_model
             result["requested_effort"] = codex_requested_effort
             result["actual_effort"] = codex_actual_effort
             result["model_attested"] = codex_model_attested_ok
+            if codex_raw_stream_ref:
+                result["raw_stream_ref"] = codex_raw_stream_ref
+                result.setdefault("response_ref", codex_raw_stream_ref)
         if model == "antigravity":
             result["work_package_id"] = (flash_package or {}).get("package_id")
             result["structured_output_enforced"] = True
@@ -9626,11 +11896,13 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
             result["model_policy"] = model_policy
         if effort_policy:
             result["effort_policy"] = effort_policy
-        if response_truncated:
+        if response_truncated and response_ref:
             result["response_truncated"] = True
             result["response_chars"] = len(response or "")
             result["response_ref"] = response_ref
             result["response_redacted"] = redact_response
+            if response_ref_truncated:
+                result["response_ref_truncated"] = True
             if redact_response:
                 result["note"] = "Long error response was stored with safety redaction; use retrieve_shared_context(response_ref, query) for details."
             else:
@@ -9638,9 +11910,10 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
         result["prompt_budget"] = prompt_budget
         if budget_reason:
             result["budget_reason"] = budget_reason
-        result = apply_response_envelope_budget(
-            result, args.get("max_response_chars"), project_info.name, topic_arg, f"consult:{consulted_name}"
-        )
+        if not flash_async_worker:
+            result = apply_response_envelope_budget(
+                result, args.get("max_response_chars"), project_info.name, topic_arg, f"consult:{consulted_name}"
+            )
         return result
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
@@ -9676,7 +11949,10 @@ def consult(model: str, args: dict[str, Any]) -> dict[str, Any]:
                     "post_commit_error": _flash_scrub_stale_claims(error)[:600],
                     "progress": flash_terminal_progress(post_commit["disposition"], mode, message),
                 }
-        store_consultation(project_info, model, mode, prompt, "", "error", error, started_at)
+        store_consultation(
+            project_info, model, mode, prompt, "", "error", error, started_at,
+            effort=effort if attribution else None, **attribution,
+        )
         raise
 
 
@@ -9747,8 +12023,10 @@ def _envelope_header_fields(result: Mapping[str, Any]) -> dict[str, Any]:
     for key in (
         "status", "outcome", "accepted", "credit_eligible", "worker_status", "disposition",
         "receipt", "work_package_id", "model", "attested_model", "attestation", "model_attested",
-        "elapsed_seconds", "native_handoff", "caveats", "response_ref", "truncated",
+        "elapsed_seconds", "native_handoff", "caveats", "response_ref", "response_ref_truncated",
+        "raw_stream_ref", "truncated", "max_response_chars_applied", "max_response_chars_requested",
         "request_id", "async_worker", "poll", "scope_gaps", "weak_answers", "suggested_read_context",
+        "labour_mix", "role", "native_role", "native_model", "native_effort", "flash_skip_line",
     ):
         if key in result:
             header[key] = result[key]
@@ -9817,6 +12095,13 @@ def _condense_header_value(key: str, value: Any) -> Any:
             else:
                 condensed[essential_key] = _trim_long_strings(raw_val, _CONDENSED_FIELD_STRING_CAP)
         return condensed or {"note": "condensed; see response_ref"}
+    if key == "caveats" and isinstance(value, list):
+        return [
+            {k: _trim_long_strings(v, _CONDENSED_FIELD_STRING_CAP) for k, v in item.items()}
+            if isinstance(item, Mapping)
+            else _trim_long_strings(item, _CONDENSED_FIELD_STRING_CAP)
+            for item in value[:5]
+        ]
     if key == "scope_gaps" and isinstance(value, list):
         return _trim_long_strings(value[:5], _CONDENSED_FIELD_STRING_CAP)
     if key == "weak_answers" and isinstance(value, list):
@@ -9904,29 +12189,495 @@ def _trim_long_strings(value: Any, per_string_budget: int) -> Any:
     return value
 
 
+_ANSWER_MIN_PREFIX_CHARS = 600
+_ANSWER_CAP_FLOOR = _ANSWER_MIN_PREFIX_CHARS + len(_ENVELOPE_TRUNCATION_MARKER)
+_KNOWN_STRUCTURED_KEYS = frozenset({
+    "package_id", "status", "summary", "acceptance_criteria", "files_changed",
+    "checks", "evidence", "claims", "ambiguities", "risks", "next_action",
+    "brain_verification_required", "research_coverage", "scope_gaps",
+})
+_DIAGNOSTIC_BODY_DROP_ORDER = (
+    "prompt_notice", "model_resolution", "usage", "cli", "progress",
+    "containment", "containment_apply", "brain_verification",
+    "suggested_read_context_note", "timeout_evidence", "fallback_advice",
+    "note", "root_path", "applied_files", "candidate_files",
+    "quarantine_files", "missing_context_files", "validation_failures",
+    "quarantine_path", "quarantine_sha256", "artifact_disposition",
+    "apply_skipped_reason", "prompt_budget", "budget_reason",
+    "structured_output_enforced", "response_truncated", "response_chars",
+    "response_redacted", "completed_at", "requested_model", "resolved_model",
+    "mode", "effort", "project",
+)
+
+
+def _envelope_size(obj: Mapping[str, Any]) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, default=str))
+
+
+def _merged_envelope(header: Mapping[str, Any], body: Mapping[str, Any]) -> dict[str, Any]:
+    merged = dict(header)
+    merged.update(body)
+    return merged
+
+
+def _condense_path_list(items: Any, max_items: int = 5, item_cap: int = 180) -> Any:
+    if not isinstance(items, list):
+        return items
+    trimmed = [_trim_long_strings(item, item_cap) for item in items[:max_items]]
+    if len(items) > max_items:
+        trimmed.append(f"... (+{len(items) - max_items} more; see response_ref)")
+    return trimmed
+
+
+def _max_string_length(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return max((_max_string_length(item) for item in value), default=0)
+    if isinstance(value, Mapping):
+        return max((_max_string_length(val) for val in value.values()), default=0)
+    return 0
+
+
+def _binary_search_string_cap(
+    body: Mapping[str, Any], header: Mapping[str, Any], budget: int, lo: int, hi: int
+) -> dict[str, Any] | None:
+    lo_candidate = {k: _trim_long_strings(v, lo) for k, v in body.items()}
+    if _envelope_size(_merged_envelope(header, lo_candidate)) > budget:
+        return None
+    if hi <= lo:
+        return lo_candidate
+    hi_candidate = {k: _trim_long_strings(v, hi) for k, v in body.items()}
+    if _envelope_size(_merged_envelope(header, hi_candidate)) <= budget:
+        return hi_candidate
+    best = lo_candidate
+    low, high = lo, hi
+    for _ in range(12):
+        if low > high:
+            break
+        mid = (low + high) // 2
+        candidate = {k: _trim_long_strings(v, mid) for k, v in body.items()}
+        if _envelope_size(_merged_envelope(header, candidate)) <= budget:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
 def _condense_bulky_diagnostics(working: dict[str, Any]) -> dict[str, Any]:
     """Drop/condense known-bulky diagnostic blocks to their essentials before
-    the proportional string trimmer runs, so budget is spent on the actual
-    payload (structured_output/response) rather than model_resolution.catalog_status
-    or a verbose progress/containment block."""
+    evidence/answer trimming runs, so budget is spent on the actual payload
+    (structured_output/response) rather than model_resolution.catalog_status
+    or verbose progress/containment/cli/brain_verification blocks."""
     model_resolution = working.get("model_resolution")
-    if isinstance(model_resolution, Mapping) and "catalog_status" in model_resolution:
+    if isinstance(model_resolution, Mapping):
         condensed = dict(model_resolution)
         condensed.pop("catalog_status", None)
+        if _envelope_size(condensed) > 300:
+            small = {
+                k: condensed[k]
+                for k in ("status", "model_family", "target_agent", "target_model", "effort", "source", "fallback_from")
+                if k in condensed
+            }
+            small["note"] = "condensed; see response_ref"
+            condensed = small
         working["model_resolution"] = condensed
     progress = working.get("progress")
-    if isinstance(progress, Mapping) and len(json.dumps(progress, ensure_ascii=False, default=str)) > 400:
+    if isinstance(progress, Mapping) and _envelope_size(progress) > 400:
         working["progress"] = {
             "status": progress.get("status") or progress.get("state"),
             "note": "condensed; see response_ref",
         }
     containment = working.get("containment")
-    if isinstance(containment, Mapping) and len(json.dumps(containment, ensure_ascii=False, default=str)) > 400:
+    if isinstance(containment, Mapping) and _envelope_size(containment) > 400:
         working["containment"] = {
             "status": containment.get("status") or containment.get("integrity"),
             "note": "condensed; see response_ref",
         }
+    containment_apply = working.get("containment_apply")
+    if isinstance(containment_apply, Mapping) and _envelope_size(containment_apply) > 300:
+        compact_apply: dict[str, Any] = {"note": "condensed; see response_ref"}
+        for key in ("refused", "skipped", "integrity", "rolled_back"):
+            if key in containment_apply:
+                compact_apply[key] = containment_apply[key]
+        if isinstance(containment_apply.get("applied"), list):
+            compact_apply["applied_count"] = len(containment_apply["applied"])
+        working["containment_apply"] = compact_apply
+    cli = working.get("cli")
+    if isinstance(cli, Mapping) and _envelope_size(cli) > 300:
+        working["cli"] = {
+            k: cli[k]
+            for k in ("conversation_id", "duration_seconds", "num_turns", "model", "attestation")
+            if k in cli
+        }
+    brain_ver = working.get("brain_verification")
+    if isinstance(brain_ver, Mapping) and _envelope_size(brain_ver) > 120:
+        working["brain_verification"] = {
+            "required": bool(brain_ver.get("required", True)),
+            "status": brain_ver.get("status", "pending"),
+        }
+    prompt_notice = working.get("prompt_notice")
+    if isinstance(prompt_notice, Mapping) and _envelope_size(prompt_notice) > 300:
+        working["prompt_notice"] = {
+            k: prompt_notice[k] for k in ("tokens", "context_ref") if k in prompt_notice
+        }
+        working["prompt_notice"]["note"] = "condensed; see response_ref"
+    usage = working.get("usage")
+    if isinstance(usage, Mapping) and _envelope_size(usage) > 200:
+        if "total_tokens" in usage:
+            working["usage"] = {"total_tokens": usage["total_tokens"]}
+        else:
+            working["usage"] = {"note": "condensed; see response_ref"}
+    for text_key, cap in (("suggested_read_context_note", 160), ("fallback_advice", 240)):
+        if isinstance(working.get(text_key), str) and len(working[text_key]) > cap:
+            working[text_key] = _trim_long_strings(working[text_key], cap)
     return working
+
+
+def _condense_structured_evidence_pass_a(structured: dict[str, Any], header_has_gaps: bool) -> None:
+    if isinstance(structured.get("evidence"), list):
+        orig = structured["evidence"]
+        trimmed_ev = []
+        for item in orig[:4]:
+            if isinstance(item, dict):
+                entry = dict(item)
+                for k, c in (("observation", 160), ("claim", 160), ("path", 160), ("line", 60)):
+                    if k in entry:
+                        entry[k] = _trim_long_strings(entry[k], c)
+                trimmed_ev.append(entry)
+            else:
+                trimmed_ev.append(_trim_long_strings(item, 160))
+        if len(orig) > 4:
+            trimmed_ev.append({"note": f"+{len(orig) - 4} more evidence items; see response_ref"})
+        structured["evidence"] = trimmed_ev
+    if isinstance(structured.get("research_coverage"), list):
+        new_cov = []
+        for item in structured["research_coverage"]:
+            if not isinstance(item, dict):
+                new_cov.append(item)
+                continue
+            cov_item = dict(item)
+            if isinstance(cov_item.get("evidence"), list):
+                new_ev = []
+                for ev in cov_item["evidence"]:
+                    if isinstance(ev, dict):
+                        ev_copy = dict(ev)
+                        for k, c in (("observation", 160), ("location", 160), ("locator", 80)):
+                            if k in ev_copy:
+                                ev_copy[k] = _trim_long_strings(ev_copy[k], c)
+                        new_ev.append(ev_copy)
+                    else:
+                        new_ev.append(_trim_long_strings(ev, 160))
+                cov_item["evidence"] = new_ev
+            for list_key in ("competing_explanations_checked", "gaps"):
+                if isinstance(cov_item.get(list_key), list):
+                    cov_item[list_key] = _trim_long_strings(cov_item[list_key], 180)
+            new_cov.append(cov_item)
+        structured["research_coverage"] = new_cov
+    if isinstance(structured.get("checks"), list):
+        orig_checks = structured["checks"]
+        new_checks = []
+        for chk in orig_checks[:4]:
+            if isinstance(chk, dict):
+                chk_copy = dict(chk)
+                for k in ("output_excerpt", "command"):
+                    if k in chk_copy:
+                        chk_copy[k] = _trim_long_strings(chk_copy[k], 140)
+                new_checks.append(chk_copy)
+            else:
+                new_checks.append(_trim_long_strings(chk, 140))
+        if len(orig_checks) > 4:
+            new_checks.append({"note": f"+{len(orig_checks) - 4} more checks; see response_ref"})
+        structured["checks"] = new_checks
+    if isinstance(structured.get("files_changed"), list):
+        orig_files = structured["files_changed"]
+        new_files = []
+        for fc in orig_files[:6]:
+            if isinstance(fc, dict):
+                fc_copy = dict(fc)
+                if "path" in fc_copy:
+                    fc_copy["path"] = _trim_long_strings(fc_copy["path"], 160)
+                if "change" in fc_copy:
+                    fc_copy["change"] = _trim_long_strings(fc_copy["change"], 120)
+                new_files.append(fc_copy)
+            else:
+                new_files.append(_trim_long_strings(fc, 160))
+        if len(orig_files) > 6:
+            new_files.append({"path": "...", "change": f"+{len(orig_files) - 6} more files; see response_ref"})
+        structured["files_changed"] = new_files
+    for list_key in ("claims", "acceptance_criteria"):
+        if isinstance(structured.get(list_key), list):
+            new_items = []
+            for entry in structured[list_key]:
+                if isinstance(entry, dict) and isinstance(entry.get("evidence"), list):
+                    ecopy = dict(entry)
+                    ecopy["evidence"] = _trim_long_strings(ecopy["evidence"][:2], 120)
+                    new_items.append(ecopy)
+                else:
+                    new_items.append(entry)
+            structured[list_key] = new_items
+    if isinstance(structured.get("risks"), list):
+        structured["risks"] = _trim_long_strings(structured["risks"][:4], 160)
+    if header_has_gaps and isinstance(structured.get("scope_gaps"), list):
+        new_gaps = []
+        for gap in structured["scope_gaps"]:
+            if isinstance(gap, dict):
+                gcopy = dict(gap)
+                for k, c in (("why_needed", 120), ("symbol", 80)):
+                    if k in gcopy:
+                        gcopy[k] = _trim_long_strings(gcopy[k], c)
+                new_gaps.append(gcopy)
+            else:
+                new_gaps.append(_trim_long_strings(gap, 120))
+        structured["scope_gaps"] = new_gaps
+    for key in list(structured.keys()):
+        if key not in _KNOWN_STRUCTURED_KEYS:
+            val = structured[key]
+            if isinstance(val, list) and len(val) > 5:
+                structured[key] = _trim_long_strings(val[:5], 120) + [
+                    f"... (+{len(val) - 5} more; see response_ref)"
+                ]
+            else:
+                structured[key] = _trim_long_strings(val, 160)
+
+
+def _condense_structured_evidence_pass_b(structured: dict[str, Any]) -> None:
+    if isinstance(structured.get("research_coverage"), list):
+        for cov_item in structured["research_coverage"]:
+            if not isinstance(cov_item, dict):
+                continue
+            if isinstance(cov_item.get("evidence"), list):
+                compact_ev = []
+                for ev in cov_item["evidence"]:
+                    if isinstance(ev, dict):
+                        ev_copy = dict(ev)
+                        if isinstance(ev_copy.get("observation"), str) and len(ev_copy["observation"]) > 40:
+                            ev_copy["observation"] = "[see response_ref]"
+                        compact_ev.append(ev_copy)
+                    else:
+                        compact_ev.append(_trim_long_strings(ev, 60))
+                cov_item["evidence"] = compact_ev
+            if isinstance(cov_item.get("competing_explanations_checked"), list):
+                cov_item["competing_explanations_checked"] = _trim_long_strings(
+                    cov_item["competing_explanations_checked"][:1], 80
+                )
+            if isinstance(cov_item.get("gaps"), list):
+                cov_item["gaps"] = _trim_long_strings(cov_item["gaps"][:1], 100)
+    if isinstance(structured.get("evidence"), list) and structured["evidence"]:
+        orig = structured["evidence"]
+        if len(orig) <= 2:
+            structured["evidence"] = [
+                {
+                    k: _trim_long_strings(item[k], 60)
+                    for k in ("path", "line", "observation")
+                    if k in item
+                }
+                if isinstance(item, dict)
+                else _trim_long_strings(item, 60)
+                for item in orig
+            ]
+        else:
+            structured["evidence"] = [{"note": f"{len(orig)} evidence items trimmed; see response_ref"}]
+    if isinstance(structured.get("checks"), list):
+        new_checks = []
+        for chk in structured["checks"][:3]:
+            if isinstance(chk, dict):
+                chk_copy = {k: chk[k] for k in ("command", "status", "exit_code") if k in chk}
+                if "command" in chk_copy:
+                    chk_copy["command"] = _trim_long_strings(chk_copy["command"], 80)
+                if chk.get("output_excerpt"):
+                    chk_copy["output_excerpt"] = "[see response_ref]"
+                new_checks.append(chk_copy)
+        structured["checks"] = new_checks
+    if isinstance(structured.get("files_changed"), list):
+        orig_files = structured["files_changed"]
+        new_files = []
+        for fc in orig_files[:3]:
+            if isinstance(fc, dict):
+                fc_copy = {}
+                if "path" in fc:
+                    fc_copy["path"] = _trim_long_strings(fc["path"], 120)
+                if "change" in fc:
+                    fc_copy["change"] = _trim_long_strings(fc["change"], 60)
+                new_files.append(fc_copy)
+        if len(orig_files) > 3:
+            new_files.append({"path": "...", "change": f"+{len(orig_files) - 3} more; see response_ref"})
+        structured["files_changed"] = new_files
+    for list_key in ("claims", "acceptance_criteria"):
+        if isinstance(structured.get(list_key), list):
+            for entry in structured[list_key]:
+                if isinstance(entry, dict) and entry.get("evidence"):
+                    entry["evidence"] = ["see response_ref"]
+    if isinstance(structured.get("risks"), list):
+        structured["risks"] = _trim_long_strings(structured["risks"][:2], 100)
+
+
+def _condense_envelope_body(header: Mapping[str, Any], raw_body: dict[str, Any], budget: int) -> dict[str, Any]:
+    """Fit body within budget using an answers-last condensation order:
+    1) top-level non-answer path lists/notes; 2) structured evidence,
+    observations, checks excerpts, and path lists; 3) drop bulky non-answer
+    diagnostics; 4) only then trim answer-bearing fields while protecting a
+    >=600-char prefix floor whenever the budget allows."""
+    body = copy.deepcopy(raw_body)
+    if _envelope_size(_merged_envelope(header, body)) <= budget:
+        return body
+
+    # Stage 1: top-level non-answer path lists & notes
+    for path_key in ("applied_files", "candidate_files", "quarantine_files", "missing_context_files"):
+        if path_key in body:
+            body[path_key] = _condense_path_list(body[path_key])
+    for note_key in ("suggested_read_context_note", "fallback_advice", "note", "root_path", "apply_skipped_reason"):
+        if isinstance(body.get(note_key), str) and len(body[note_key]) > 200:
+            body[note_key] = _trim_long_strings(body[note_key], 200)
+    if isinstance(body.get("validation_failures"), list):
+        body["validation_failures"] = _condense_path_list(body["validation_failures"], max_items=3, item_cap=200)
+    if isinstance(body.get("timeout_evidence"), (dict, list)) and _envelope_size(body["timeout_evidence"]) > 250:
+        body["timeout_evidence"] = _trim_long_strings(body["timeout_evidence"], 120)
+    if _envelope_size(_merged_envelope(header, body)) <= budget:
+        return body
+
+    # Stage 2: shorten evidence / observation / checks / path lists inside structured_output
+    structured = body.get("structured_output") if isinstance(body.get("structured_output"), dict) else None
+    if structured is not None:
+        _condense_structured_evidence_pass_a(structured, "scope_gaps" in header)
+        if _envelope_size(_merged_envelope(header, body)) <= budget:
+            return body
+        _condense_structured_evidence_pass_b(structured)
+        if _envelope_size(_merged_envelope(header, body)) <= budget:
+            return body
+
+    # Stage 2c: drop bulky diagnostic keys from body & clear collapsed evidence arrays
+    for drop_key in _DIAGNOSTIC_BODY_DROP_ORDER:
+        if drop_key == "note" and "max_response_chars_applied" in header:
+            continue
+        if drop_key in body:
+            body.pop(drop_key, None)
+            if _envelope_size(_merged_envelope(header, body)) <= budget:
+                return body
+
+    if structured is not None:
+        for clear_key in ("evidence", "checks", "files_changed", "risks"):
+            if structured.get(clear_key):
+                structured[clear_key] = []
+                if _envelope_size(_merged_envelope(header, body)) <= budget:
+                    return body
+        if "scope_gaps" in header and structured.get("scope_gaps"):
+            structured["scope_gaps"] = []
+            if _envelope_size(_merged_envelope(header, body)) <= budget:
+                return body
+        for key in list(structured.keys()):
+            if key not in _KNOWN_STRUCTURED_KEYS:
+                structured.pop(key, None)
+                if _envelope_size(_merged_envelope(header, body)) <= budget:
+                    return body
+        for list_key in ("claims", "acceptance_criteria"):
+            if isinstance(structured.get(list_key), list):
+                for entry in structured[list_key]:
+                    if isinstance(entry, dict) and entry.get("evidence"):
+                        entry["evidence"] = []
+                if _envelope_size(_merged_envelope(header, body)) <= budget:
+                    return body
+        if isinstance(structured.get("research_coverage"), list):
+            for cov_item in structured["research_coverage"]:
+                if isinstance(cov_item, dict):
+                    for ev_key in ("evidence", "competing_explanations_checked", "gaps"):
+                        if cov_item.get(ev_key):
+                            cov_item[ev_key] = []
+            if _envelope_size(_merged_envelope(header, body)) <= budget:
+                return body
+
+    # Stage 3: answers themselves exceed budget. Keep >=600-char prefixes if possible.
+    max_len = max(_ANSWER_CAP_FLOOR, _max_string_length(body))
+    fitted = _binary_search_string_cap(body, header, budget, _ANSWER_CAP_FLOOR, max_len)
+    if fitted is not None:
+        return fitted
+
+    if structured is not None:
+        # Before shrinking summary / research answers below 600 chars, bound secondary fields.
+        if isinstance(structured.get("claims"), list):
+            structured["claims"] = [
+                {**c, "statement": _trim_long_strings(c.get("statement"), 180)}
+                if isinstance(c, dict)
+                else _trim_long_strings(c, 180)
+                for c in structured["claims"][:4]
+            ]
+        if isinstance(structured.get("acceptance_criteria"), list):
+            structured["acceptance_criteria"] = [
+                {**ac, "criterion": _trim_long_strings(ac.get("criterion"), 140)}
+                if isinstance(ac, dict)
+                else _trim_long_strings(ac, 140)
+                for ac in structured["acceptance_criteria"]
+            ]
+        if isinstance(structured.get("ambiguities"), list):
+            structured["ambiguities"] = _trim_long_strings(structured["ambiguities"][:3], 180)
+        if isinstance(structured.get("next_action"), str):
+            structured["next_action"] = _trim_long_strings(structured["next_action"], 200)
+        if isinstance(structured.get("research_coverage"), list):
+            for cov_item in structured["research_coverage"]:
+                if isinstance(cov_item, dict) and isinstance(cov_item.get("question"), str):
+                    cov_item["question"] = _trim_long_strings(cov_item["question"], 160)
+        fitted = _binary_search_string_cap(body, header, budget, _ANSWER_CAP_FLOOR, max_len)
+        if fitted is not None:
+            return fitted
+
+        # Second secondary squeeze: drop claims / shorten remaining non-answer text
+        structured["claims"] = []
+        if isinstance(structured.get("acceptance_criteria"), list):
+            ac_list = structured["acceptance_criteria"]
+            crit_cap = 80 if len(ac_list) <= 4 else max(40, min(80, 320 // len(ac_list)))
+            structured["acceptance_criteria"] = [
+                {
+                    **({"id": ac["id"]} if "id" in ac and ac["id"] is not None else {"index": ac.get("index", idx)}),
+                    **({"criterion": _trim_long_strings(ac["criterion"], crit_cap)} if "criterion" in ac else {}),
+                    **({"status": ac["status"]} if "status" in ac else {}),
+                }
+                if isinstance(ac, dict)
+                else _trim_long_strings(ac, crit_cap)
+                for idx, ac in enumerate(ac_list, 1)
+            ]
+        if isinstance(structured.get("ambiguities"), list):
+            structured["ambiguities"] = _trim_long_strings(structured["ambiguities"][:2], 120)
+        if isinstance(structured.get("next_action"), str):
+            structured["next_action"] = _trim_long_strings(structured["next_action"], 140)
+        if isinstance(structured.get("research_coverage"), list):
+            for cov_item in structured["research_coverage"]:
+                if isinstance(cov_item, dict) and isinstance(cov_item.get("question"), str):
+                    cov_item["question"] = _trim_long_strings(cov_item["question"], 100)
+        fitted = _binary_search_string_cap(body, header, budget, _ANSWER_CAP_FLOOR, max_len)
+        if fitted is not None:
+            return fitted
+
+        # If acceptance_criteria is long, shorten criterion text further rather than dropping entries.
+        if isinstance(structured.get("acceptance_criteria"), list) and len(structured["acceptance_criteria"]) > 4:
+            structured["acceptance_criteria"] = [
+                {
+                    **({"id": ac["id"]} if "id" in ac and ac["id"] is not None else {"index": ac.get("index", idx)}),
+                    **(
+                        {
+                            "criterion": (str(ac["criterion"])[:16] + "…")
+                            if len(str(ac["criterion"])) > 17
+                            else ac["criterion"]
+                        }
+                        if "criterion" in ac
+                        else {}
+                    ),
+                    **({"status": ac["status"]} if "status" in ac else {}),
+                }
+                if isinstance(ac, dict)
+                else ((str(ac)[:16] + "…") if len(str(ac)) > 17 else ac)
+                for idx, ac in enumerate(structured["acceptance_criteria"], 1)
+            ]
+            fitted = _binary_search_string_cap(body, header, budget, _ANSWER_CAP_FLOOR, max_len)
+            if fitted is not None:
+                return fitted
+
+    # Whole budget is smaller than 600-char prefixes for all remaining answers:
+    # binary search down to 40 so we still use as much of budget as fits.
+    fitted = _binary_search_string_cap(body, header, budget, 40, _ANSWER_CAP_FLOOR)
+    if fitted is not None:
+        return fitted
+    return {k: _trim_long_strings(v, 40) for k, v in body.items()}
 
 
 def apply_response_envelope_budget(
@@ -9940,7 +12691,8 @@ def apply_response_envelope_budget(
     (default RESPONSE_ENVELOPE_DEFAULT_CHARS=6000 when unset), keeping a compact
     header intact first. When structured_output is present, the duplicated raw
     "response" string is dropped (response_ref covers it). The full untrimmed
-    result is always retrievable through response_ref/retrieve_shared_context."""
+    result is always retrievable through response_ref/retrieve_shared_context.
+    Blocked implementation diagnostics from an unattested model stay intact inline."""
     if not isinstance(result, dict):
         return result
     try:
@@ -9962,38 +12714,55 @@ def apply_response_envelope_budget(
         # response JSON string" defect the envelope budget exists to close.
         working.pop("response", None)
 
-    try:
-        redact = str(result.get("status")) not in ("ok", "completed")
-        stored_payload = json.dumps(result, indent=1, ensure_ascii=False, default=str)
-        stored = store_shared_context(
-            project, topic, stored_payload, source or "response_envelope",
-            "response_envelope", None, redact=redact,
+    existing_ref = result.get("response_ref")
+    raw_stream_ref = result.get("raw_stream_ref")
+    keep_existing_ref = bool(
+        existing_ref
+        and (
+            existing_ref != raw_stream_ref
+            or result.get("truncated")
+            or result.get("response_truncated")
         )
-        working["response_ref"] = stored.get("ref")
-    except Exception as exc:  # noqa: BLE001
-        log(f"response envelope stash failed: {exc}")
-        working.setdefault("response_ref", result.get("response_ref"))
+    )
+    if keep_existing_ref:
+        working["response_ref"] = existing_ref
+        if result.get("response_ref_truncated"):
+            working["response_ref_truncated"] = True
+    else:
+        try:
+            redact = str(result.get("status")) not in ("ok", "completed")
+            stored_payload = json.dumps(result, indent=1, ensure_ascii=False, default=str)
+            stored = store_shared_context(
+                project, topic, stored_payload, source or "response_envelope",
+                "response_envelope", None, redact=redact,
+            )
+            working["response_ref"] = stored.get("ref")
+            if stored.get("response_ref_truncated"):
+                working["response_ref_truncated"] = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"response envelope stash failed: {exc}")
+            working.setdefault("response_ref", existing_ref)
     working["truncated"] = True
 
     working = _condense_bulky_diagnostics(working)
+    if (
+        has_structured
+        and normalize_lookup(result.get("mode")) in _FLASH_IMPLEMENTATION_MODES
+        and result.get("outcome") == "blocked"
+        and any(
+            isinstance(caveat, dict) and caveat.get("code") == "model_unattested"
+            for caveat in result.get("caveats") or []
+        )
+    ):
+        # Keep the exact blocker when the envelope budget would trim it.
+        return working
+
     # WP-SB8D item 2: header fields are now individually bounded (a bulky
     # native_handoff/caveats object or an oversized string can no longer push
     # the result past budget on its own).
     header = _bounded_header_fields(working)
-    header_len = len(json.dumps(header, ensure_ascii=False, default=str))
-    remaining = max(200, budget - header_len - 80)
-
-    body = {k: v for k, v in working.items() if k not in header}
-    body_serialized = json.dumps(body, ensure_ascii=False, default=str)
-    if len(body_serialized) > remaining:
-        per_string_cap = 4000
-        trimmed_body = body
-        for _ in range(10):
-            trimmed_body = {k: _trim_long_strings(v, per_string_cap) for k, v in body.items()}
-            if len(json.dumps(trimmed_body, ensure_ascii=False, default=str)) <= remaining or per_string_cap <= 40:
-                break
-            per_string_cap = max(40, per_string_cap // 2)
-        body = trimmed_body
+    raw_body = {k: v for k, v in working.items() if k not in header}
+    body = _condense_envelope_body(header, raw_body, budget)
 
     final = dict(header)
     final.update(body)
@@ -10003,8 +12772,117 @@ def apply_response_envelope_budget(
     return _enforce_envelope_size_guarantee(final, budget)
 
 
+def _context_ingress_max_chars() -> int:
+    """Brain-context ingress cap from AGENT_BROKER_CONTEXT_INGRESS_MAX_CHARS (default 8000)."""
+    raw = os.environ.get("AGENT_BROKER_CONTEXT_INGRESS_MAX_CHARS")
+    if raw is not None and str(raw).strip() != "":
+        return max(2_000, _env_int("AGENT_BROKER_CONTEXT_INGRESS_MAX_CHARS", 8_000))
+    fallback = getattr(routing_gate, "CONTEXT_INGRESS_MAX_CHARS", 8_000)
+    try:
+        return max(2_000, int(fallback))
+    except (TypeError, ValueError):
+        return 8_000
+
+
+def _mcp_text_for_value(value: Any) -> str:
+    if isinstance(value, str):
+        text = value
+    elif COMPACT_JSON_RESULTS:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    else:
+        text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    return _mask_redact_terms(text)
+
+
+def _estimate_mcp_content_chars(value: Any) -> int:
+    final_text = _mcp_text_for_value(value)
+    return len(json.dumps([{"type": "text", "text": final_text}]))
+
+
+def _apply_ingress_capped_response_budget(
+    result: dict[str, Any],
+    max_response_chars: Any,
+    project: str | None = None,
+    topic: str | None = None,
+    source: str | None = None,
+) -> dict[str, Any]:
+    """Clamp effective max_response_chars and re-budget (<= 3 passes) so the final
+    serialized MCP content stays within AGENT_BROKER_CONTEXT_INGRESS_MAX_CHARS."""
+    if not isinstance(result, dict):
+        return result
+    ingress_cap = _context_ingress_max_chars()
+    requested_int: int | None = None
+    if max_response_chars not in (None, ""):
+        try:
+            requested_int = int(max_response_chars)
+        except (TypeError, ValueError):
+            requested_int = None
+    base_budget = (
+        RESPONSE_ENVELOPE_DEFAULT_CHARS
+        if requested_int is None
+        else max(800, min(requested_int, MAX_CONSULT_RESPONSE_CHARS))
+    )
+    current_budget = min(base_budget, ingress_cap)
+    source_snapshot = dict(result)
+    best_candidate: dict[str, Any] = source_snapshot
+    best_mcp_len: int | None = None
+
+    for pass_idx in range(3):
+        working_input = dict(source_snapshot)
+        clamped = (
+            (requested_int is not None and current_budget < requested_int)
+            or (requested_int is None and current_budget < base_budget)
+        )
+        if clamped:
+            req_value = requested_int if requested_int is not None else base_budget
+            clamp_note = (
+                f"Clamped max_response_chars from {req_value} to {current_budget} "
+                f"to fit the {ingress_cap}-char brain-context ingress cap."
+            )
+            working_input["max_response_chars_applied"] = current_budget
+            working_input["max_response_chars_requested"] = req_value
+            existing_note = str(working_input.get("note") or "").strip()
+            if not existing_note:
+                working_input["note"] = clamp_note
+            elif "clamped max_response_chars" not in existing_note.lower():
+                working_input["note"] = f"{existing_note} {clamp_note}"
+
+        candidate = apply_response_envelope_budget(
+            working_input, current_budget, project, topic, source
+        )
+        cand_ref = candidate.get("response_ref")
+        snap_ref = source_snapshot.get("response_ref")
+        if (
+            cand_ref
+            and cand_ref != source_snapshot.get("raw_stream_ref")
+            and snap_ref in (None, source_snapshot.get("raw_stream_ref"))
+        ):
+            source_snapshot["response_ref"] = cand_ref
+            if candidate.get("response_ref_truncated"):
+                source_snapshot["response_ref_truncated"] = True
+
+        mcp_len = _estimate_mcp_content_chars(candidate)
+        if best_mcp_len is None or mcp_len < best_mcp_len:
+            best_candidate = candidate
+            best_mcp_len = mcp_len
+        if mcp_len <= ingress_cap:
+            return candidate
+
+        json_len = len(json.dumps(candidate, ensure_ascii=False, default=str))
+        margin = 120 * (pass_idx + 1)
+        target_mcp = max(800, ingress_cap - margin)
+        scaled = int(target_mcp * (json_len / max(1, mcp_len)))
+        next_budget = max(800, min(current_budget - 1, scaled))
+        if next_budget >= current_budget:
+            break
+        current_budget = next_budget
+
+    return best_candidate
+
+
 def _decision_string_list(
-    value: Any, field: str, maximum: int, *, item_max_chars: int = 500
+    value: Any, field: str, maximum: int, *, item_max_chars: int = 500,
+    tolerant: bool = True, warnings: list[str] | None = None,
 ) -> list[str]:
     if value is None:
         return []
@@ -10012,12 +12890,16 @@ def _decision_string_list(
     if len(raw_items) > maximum:
         raise ValueError(f"brief.{field} allows at most {maximum} items")
     items: list[str] = []
-    for raw in raw_items:
+    for index, raw in enumerate(raw_items):
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"every brief.{field} item must be a nonempty string")
         item = raw.strip()
-        if len(item) > item_max_chars:
-            raise ValueError(f"every brief.{field} item must be at most {item_max_chars} characters")
+        if tolerant:
+            _soft_text_limit(item, item_max_chars, f"brief.{field}[{index}]", warnings)
+        elif len(item) > item_max_chars:
+            raise ValueError(
+                f"brief.{field}[{index}] is {len(item)} characters; the limit is {item_max_chars}"
+            )
         items.append(item)
     return items
 
@@ -10029,28 +12911,31 @@ def _normalized_decision_brief(
     brief_max_tokens: int = DECISION_BRIEF_MAX_TOKENS,
     evidence_excerpt_max_bytes: int = DECISION_EVIDENCE_EXCERPT_MAX_BYTES,
     prompt_budget: str = "standard",
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("brief must be an object")
     decision = str(value.get("decision") or "").strip()
     if not decision:
         raise ValueError("brief.decision is required")
-    if len(decision) > 2000:
-        raise ValueError("brief.decision must be at most 2000 characters")
+    _soft_text_limit(decision, 2000, "brief.decision", warnings)
 
     raw_options = _array_values(value.get("options"), "brief.options", allow_single_string=False)
     if len(raw_options) > 4:
         raise ValueError("brief.options allows at most 4 items")
     options: list[dict[str, str]] = []
-    for item in raw_options:
+    for index, item in enumerate(raw_options):
         if not isinstance(item, Mapping):
             raise ValueError("every brief.options item must be an object")
         option_id = str(item.get("id") or "").strip()
         summary = str(item.get("summary") or "").strip()
         if not option_id or not summary:
             raise ValueError("every brief.options item requires id and summary")
-        if len(option_id) > 80 or len(summary) > 1000:
-            raise ValueError("brief option ids are limited to 80 characters and summaries to 1000")
+        if len(option_id) > 80:
+            raise ValueError(
+                f"brief options[{index}].id is {len(option_id)} characters; the limit is 80"
+            )
+        _soft_text_limit(summary, 1000, f"brief options[{index}].summary", warnings)
         options.append({"id": option_id, "summary": summary})
 
     raw_evidence = _array_values(value.get("evidence"), "brief.evidence", allow_single_string=False)
@@ -10058,7 +12943,7 @@ def _normalized_decision_brief(
         raise ValueError("brief.evidence allows at most 8 items")
     evidence: list[dict[str, str]] = []
     excerpt_bytes = 0
-    for item in raw_evidence:
+    for index, item in enumerate(raw_evidence):
         if not isinstance(item, Mapping):
             raise ValueError("every brief.evidence item must be an object")
         ref = str(item.get("ref") or "").strip()
@@ -10066,8 +12951,12 @@ def _normalized_decision_brief(
         excerpt = str(item.get("excerpt") or "").strip()
         if not ref or not claim:
             raise ValueError("every brief.evidence item requires ref and claim")
-        if len(ref) > 500 or len(claim) > 500 or len(excerpt) > 1200:
-            raise ValueError("brief evidence ref/claim/excerpt exceeds its field limit")
+        for field_name, field_value, limit in (
+            ("ref", ref, 500),
+            ("claim", claim, 500),
+            ("excerpt", excerpt, 1200),
+        ):
+            _soft_text_limit(field_value, limit, f"brief evidence[{index}].{field_name}", warnings)
         excerpt_bytes += len(excerpt.encode("utf-8"))
         evidence.append({"ref": ref, "claim": claim, "excerpt": excerpt})
     if excerpt_bytes > evidence_excerpt_max_bytes:
@@ -10076,14 +12965,22 @@ def _normalized_decision_brief(
             f"maximum is {evidence_excerpt_max_bytes}" + _prompt_budget_opt_in_hint(prompt_budget)
         )
 
+    proposed_choice = str(value.get("proposed_choice") or "").strip()
+    if len(proposed_choice) > 750:
+        if warnings is not None:
+            warnings.append(f"brief.proposed_choice is {len(proposed_choice)} characters; cut to 750")
+        proposed_choice = proposed_choice[:750]
+    else:
+        _soft_text_limit(proposed_choice, 500, "brief.proposed_choice", warnings)
+
     brief = {
         "decision": decision,
-        "constraints": _decision_string_list(value.get("constraints"), "constraints", 8),
+        "constraints": _decision_string_list(value.get("constraints"), "constraints", 8, warnings=warnings),
         "options": options,
-        "proposed_choice": str(value.get("proposed_choice") or "").strip()[:500],
-        "questions": _decision_string_list(value.get("questions"), "questions", 3),
+        "proposed_choice": proposed_choice,
+        "questions": _decision_string_list(value.get("questions"), "questions", 3, warnings=warnings),
         "evidence": evidence,
-        "uncertainties": _decision_string_list(value.get("uncertainties"), "uncertainties", 6),
+        "uncertainties": _decision_string_list(value.get("uncertainties"), "uncertainties", 6, warnings=warnings),
     }
     serialized = json.dumps(brief, ensure_ascii=False, separators=(",", ":"))
     byte_count = len(serialized.encode("utf-8"))
@@ -10540,16 +13437,17 @@ def _decision_failure(result: dict[str, Any]) -> tuple[str | None, bool]:
     return status, should_latch
 
 
-def _newest_live_neon(level: str) -> str | None:
-    """Owner 2026-11-19: the decision evaluator follows the newest live Neon at the requested level."""
+def _newest_live_gemini(family: str, level: str) -> str | None:
+    """Return the newest live Antigravity Gemini slug matching the requested family and level."""
+    fam = str(family or "").strip()
     tier = str(level or "").strip()
-    if not tier:
+    if not fam or not tier:
         return None
     try:
         models = discover_antigravity_models()
     except Exception:  # noqa: BLE001
         return None
-    pattern = rf"gemini-([0-9]+(?:\.[0-9]+)*)-neon-{re.escape(tier)}"
+    pattern = rf"gemini-([0-9]+(?:\.[0-9]+)*)-{re.escape(fam)}-{re.escape(tier)}"
     best: tuple[tuple[int, ...], str] | None = None
     for item in models or []:
         if item.get("source") != "antigravity-cli":
@@ -10563,26 +13461,203 @@ def _newest_live_neon(level: str) -> str | None:
     return best[1] if best else None
 
 
+_OWNER_SETTINGS_UNSET = object()
+
+
+def _effective_owner_settings() -> dict[str, Any] | None:
+    loaded = owner_settings.load()
+    if loaded is None:
+        return None
+    try:
+        effective = model_releases.effective_settings(
+            loaded, model_releases.load_releases()
+        )
+    except Exception:  # noqa: BLE001
+        return loaded
+    if effective == loaded:
+        return loaded
+    return effective
+
+
+def _resolve_decision_family_model(family: str, model_word: str) -> str:
+    """Resolve a schema-2 decision family word ('astra'|'sol'|'opus'|'fable'|'sonnet')
+    to the newest live model of that family, passing explicit 'gpt-*' and 'claude-*' slugs unchanged."""
+    fam = normalize_lookup(family)
+    raw_word = str(model_word or "").strip()
+    if fam == "codex" and raw_word.lower().startswith("gpt-"):
+        return raw_word
+    if fam == "claude" and raw_word.lower().startswith("claude-"):
+        return raw_word
+    word = normalize_lookup(raw_word)
+    if fam == "codex":
+        if current_codex_role_model is not _ORIG_CURRENT_CODEX_ROLE_MODEL:
+            if word == "astra":
+                return str(current_codex_role_model("frontier") or CODEX_FLAGSHIP_MODEL)
+            if word == "sol":
+                mocked_val = str(current_codex_role_model("workhorse") or "")
+                if "sol" in normalize_lookup(mocked_val):
+                    return mocked_val
+        match = match_model_request("codex", word)
+        if match.get("status") == "matched" and match.get("model"):
+            return str(match["model"])
+        role = "frontier" if word == "astra" else ("reader" if word == "luna" else "workhorse")
+        return str(current_codex_role_model(role))
+    if fam == "claude":
+        match = match_model_request("claude", word)
+        if match.get("status") == "matched" and match.get("model"):
+            return str(match["model"])
+        matches = [
+            item for item in (match.get("matches") or [])
+            if item.get("source") != "claude-cli-previous"
+        ]
+        if matches:
+            best: tuple[tuple[int, ...], str] | None = None
+            pat = re.compile(rf"^claude-{re.escape(word)}-(\d+)(?:-(\d+))?(?:-|$)", re.I)
+            for item in matches:
+                mid = str(item.get("id") or "")
+                m = pat.match(mid)
+                if m:
+                    ver = tuple(int(p) for p in m.groups() if p is not None)
+                    if best is None or ver > best[0]:
+                        best = (ver, mid)
+            return best[1] if best else str(matches[0].get("id") or word)
+        return word
+    return model_word
+
+
+def _resolve_antigravity_evaluator_model(family: str, effort: str) -> str:
+    fam = str(family or "").strip().lower()
+    tier = str(effort or "").strip().lower() or ("high" if fam == "carbon" else "xhigh")
+    live = _newest_live_gemini(fam, tier)
+    if live:
+        return live
+    if fam == "neon" and tier == "xhigh":
+        return DECISION_EVALUATOR_DEFAULT_MODEL
+    if fam == "carbon" and tier == "high":
+        return DECISION_EVALUATOR_HEAVY_DEFAULT_MODEL
+    fallback_tier = "high" if fam == "carbon" else "xhigh"
+    return _newest_live_gemini(fam, fallback_tier) or f"gemini-4-{fam}-{tier}"
+
+
+def _resolve_decision_evaluator_plan(
+    complexity: str | None = None,
+    *,
+    settings: Any = _OWNER_SETTINGS_UNSET,
+    slot: Mapping[str, Any] | None = None,
+    check_cap: bool = True,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (model_id, expensive_family, skip_notice) for the decision evaluator."""
+    cfg = _effective_owner_settings() if settings is _OWNER_SETTINGS_UNSET else settings
+    eff_complexity = complexity if complexity in ("bounded", "architecture", "critical") else "bounded"
+
+    chosen_slot: Mapping[str, Any] | None = slot
+    if chosen_slot is None and isinstance(cfg, Mapping):
+        slots = owner_settings.decision_slots(cfg, eff_complexity, "evaluator")
+        chosen_slot = next((s for s in slots if isinstance(s, Mapping) and int(s.get("percent", 0)) > 0), None)
+        if chosen_slot is None and slots:
+            chosen_slot = slots[0]
+
+    slot_agent = str((chosen_slot or {}).get("agent") or "auto").strip().lower()
+    if slot_agent == "off":
+        return None, None, None
+
+    model: str | None
+    family: str | None
+    if slot_agent == "antigravity":
+        raw_slot_model = str((chosen_slot or {}).get("model") or "").strip()
+        parsed_slot = (
+            model_releases.parse("antigravity", raw_slot_model)
+            if raw_slot_model
+            else None
+        )
+        if parsed_slot is not None:
+            family = parsed_slot.family
+            slot_effort = str(
+                (chosen_slot or {}).get("effort")
+                or _antigravity_model_effort_suffix(raw_slot_model)
+                or ("high" if family == "carbon" else "xhigh")
+            ).strip().lower()
+            clamped_model, _eff, _clamped = _clamp_antigravity_slot_model(
+                parsed_slot.model_id, slot_effort
+            )
+            if _ANTIGRAVITY_SLOT_TIER_SUFFIX_RE.search(clamped_model):
+                model = clamped_model
+            else:
+                model = f"{parsed_slot.model_id}-{slot_effort}"
+        else:
+            family = raw_slot_model.lower() or (
+                "carbon" if eff_complexity in ("architecture", "critical") else "neon"
+            )
+            slot_effort = str((chosen_slot or {}).get("effort") or (
+                "high" if family == "carbon" else "xhigh"
+            )).strip().lower()
+            model = _resolve_antigravity_evaluator_model(family, slot_effort)
+    elif slot_agent in {"codex", "claude"}:
+        word = str((chosen_slot or {}).get("model") or "").strip().lower()
+        return _resolve_decision_family_model(slot_agent, word), slot_agent, None
+    else:
+        raw = os.environ.get("AGENT_BROKER_DECISION_EVALUATOR_MODEL")
+        if raw is None:
+            if eff_complexity in ("architecture", "critical"):
+                model = _newest_live_gemini("carbon", "high") or DECISION_EVALUATOR_HEAVY_DEFAULT_MODEL
+                family = "carbon"
+            else:
+                model = _newest_live_gemini("neon", "xhigh") or DECISION_EVALUATOR_DEFAULT_MODEL
+                family = "neon"
+        else:
+            value = raw.strip()
+            if not value or normalize_lookup(value) == "off":
+                return None, None, None
+            model = value
+            low = normalize_lookup(value)
+            if re.search(r"\bcarbon\b", low):
+                family = "carbon"
+            elif re.search(r"\bneon\b", low):
+                family = "neon"
+            else:
+                family = None
+
+    if check_cap and isinstance(cfg, Mapping) and family in {"neon", "carbon"}:
+        exp_entry = (cfg.get("expensive_models") or {}).get(family) or {}
+        allowed = bool(exp_entry.get("allowed", True))
+        cap = exp_entry.get("weekly_cap")
+        capped = cap is not None and labour_mix.weekly_usage(None, family) >= int(cap)
+        if not allowed or capped:
+            notice = (
+                f"Decision evaluator {family} skipped by the owner dashboard "
+                "(disabled or weekly cap reached)."
+            )
+            return None, family, notice
+    return model, family, None
+
+
 def _decision_evaluator_model(complexity: str | None = None) -> str | None:
     """The evaluator model id, or None when the evaluator is disabled
-    ('' or 'off' in AGENT_BROKER_DECISION_EVALUATOR_MODEL)."""
-    raw = os.environ.get("AGENT_BROKER_DECISION_EVALUATOR_MODEL")
-    if raw is None:
-        level = "xhigh" if complexity in ("architecture", "critical") else "high"
-        return _newest_live_neon(level) or (
-            DECISION_EVALUATOR_HEAVY_DEFAULT_MODEL if level == "xhigh" else DECISION_EVALUATOR_DEFAULT_MODEL
-        )
-    value = raw.strip()
-    if not value or normalize_lookup(value) == "off":
-        return None
-    return value
+    ('' or 'off' in AGENT_BROKER_DECISION_EVALUATOR_MODEL or owner settings)."""
+    model, _family, _notice = _resolve_decision_evaluator_plan(complexity)
+    return model
 
 
-def _decision_fable_mode() -> str:
+def _decision_fable_mode(settings: Any = _OWNER_SETTINGS_UNSET) -> str:
+    cfg = _effective_owner_settings() if settings is _OWNER_SETTINGS_UNSET else settings
+    if isinstance(cfg, Mapping):
+        cfg_raw = (cfg.get("decision") or {}).get("fable")
+        if cfg_raw is not None and str(cfg_raw).strip():
+            cfg_mode = normalize_lookup(cfg_raw).replace(" ", "_")
+            if cfg_mode == "never":
+                return "never"
+            if cfg_mode in {"ask", "ask_me", "ask_each_time"}:
+                return "ask"
+            if cfg_mode in {"on_request", "request", "off", "none"}:
+                return "on_request"
     raw = os.environ.get("AGENT_BROKER_FABLE_MODE")
     if not raw:
         return "default"
     mode = normalize_lookup(raw).replace(" ", "_")
+    if mode in {"ask", "ask_me", "ask_each_time"}:
+        return "ask"
+    if mode == "never":
+        return "never"
     return "on_request" if mode in {"on_request", "request", "off", "none"} else "default"
 
 
@@ -10672,7 +13747,12 @@ def _decision_evaluator_timeout() -> int:
 
 
 def _run_decision_evaluator(
-    model: str, brief: Mapping[str, Any], *, package_id: str, complexity: str, timeout: int | None = None
+    model: str,
+    brief: Mapping[str, Any],
+    *,
+    package_id: str,
+    complexity: str,
+    timeout: int | None = None,
 ) -> dict[str, Any]:
     """One Antigravity CLI advice-mode pass over the normalized brief. No file staging:
     the CLI runs in a fresh empty temp directory removed afterwards. Only the detached
@@ -10696,6 +13776,7 @@ def _run_decision_evaluator(
         + f"\nLineage: {package_id}; complexity: {complexity}.\n\n"
         + _render_decision_brief_compact(brief)
     )
+    workdir = tempfile.mkdtemp(prefix="decision-evaluator-")
     command = [
         cli, "--model", str(model),
         "--dangerously-skip-permissions",
@@ -10704,11 +13785,11 @@ def _run_decision_evaluator(
         "--print-timeout", f"{timeout}s",
         "--print", prompt,
     ]
-    workdir = tempfile.mkdtemp(prefix="decision-evaluator-")
     try:
-        code, stdout, stderr = run_process(command, workdir, None, timeout=timeout + 30)
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "response": f"{type(exc).__name__}: {exc}"[:600]}
+        try:
+            code, stdout, stderr = run_process(command, workdir, None, timeout=timeout + 30)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "response": f"{type(exc).__name__}: {exc}"[:600]}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     if code == 124:
@@ -10805,20 +13886,99 @@ def _decision_evaluator_read_fresh(path: Path) -> dict[str, Any] | None:
     return data
 
 
+def _decision_evaluator_pending_path(session_key: str, package_id: str) -> Path:
+    return _decision_evaluator_dir(session_key) / "pending" / f"{safe_slug(package_id)}.json"
+
+
+def _decision_evaluator_clear_pending(session_key: str, package_id: str) -> None:
+    try:
+        _decision_evaluator_pending_path(session_key, package_id).unlink()
+    except OSError:
+        pass
+
+
 def _decision_evaluator_store_review(
-    session_key: str, package_id: str, model: str, review: Mapping[str, Any]
+    session_key: str,
+    package_id: str,
+    model: str,
+    review: Mapping[str, Any],
+    *,
+    target: str = "antigravity",
+    request_id: str | None = None,
 ) -> dict[str, Any]:
+    if not request_id:
+        pending = _decision_evaluator_read_fresh(_decision_evaluator_pending_path(session_key, package_id))
+        if pending and pending.get("request_id"):
+            request_id = str(pending["request_id"])
     text = _compact_evaluator_review(review)
-    payload = {
+    payload: dict[str, Any] = {
         "work_package_id": package_id,
+        "target": target,
         "model": model,
         "created_at": utc_now(),
         "review": dict(review),
         "text": text,
     }
+    if request_id:
+        payload["request_id"] = request_id
+    _decision_evaluator_write_json(_decision_evaluator_review_path(session_key, package_id), payload)
+    _DECISION_EVALUATOR_REVIEWS.pop((session_key, package_id), None)
+    _decision_evaluator_clear_failure(session_key, package_id)
+    _decision_evaluator_clear_pending(session_key, package_id)
+    return payload
+
+
+def _decision_evaluator_store_text_review(
+    session_key: str,
+    package_id: str,
+    model: str,
+    text: str,
+    *,
+    target: str,
+    requested_effort: str | None = None,
+    effective_effort: str | None = None,
+    attestation: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    if not request_id:
+        pending = _decision_evaluator_read_fresh(_decision_evaluator_pending_path(session_key, package_id))
+        if pending and pending.get("request_id"):
+            request_id = str(pending["request_id"])
+    compact = str(text or "").strip()[:DECISION_EVALUATOR_REVIEW_MAX_CHARS]
+    payload: dict[str, Any] = {
+        "work_package_id": package_id,
+        "target": target,
+        "model": model,
+        "requested_effort": requested_effort,
+        "effective_effort": effective_effort,
+        "attestation": attestation,
+        "created_at": utc_now(),
+        "text": compact,
+        "text_only": True,
+    }
+    if request_id:
+        payload["request_id"] = request_id
     _decision_evaluator_write_json(_decision_evaluator_review_path(session_key, package_id), payload)
     _decision_evaluator_clear_failure(session_key, package_id)
-    return payload
+    _decision_evaluator_clear_pending(session_key, package_id)
+    entry: dict[str, Any] = {
+        "target": target,
+        "lane": "switchboard_evaluator",
+        "resolved_model": model,
+        "status": "completed",
+        "response": compact,
+    }
+    if requested_effort:
+        entry["requested_effort"] = requested_effort
+    if effective_effort:
+        entry["effective_effort"] = effective_effort
+    if attestation:
+        entry["attestation"] = attestation
+    if request_id:
+        entry["request_id"] = request_id
+    stored = {"entry": entry, "text": compact}
+    _DECISION_EVALUATOR_REVIEWS[(session_key, package_id)] = stored
+    return stored
 
 
 def _decision_evaluator_load_review(session_key: str, package_id: str) -> dict[str, Any] | None:
@@ -10829,39 +13989,61 @@ def _decision_evaluator_load_review(session_key: str, package_id: str) -> dict[s
     data = _decision_evaluator_read_fresh(_decision_evaluator_review_path(session_key, package_id))
     if not data:
         return None
+    target = str(data.get("target") or "antigravity")
     review = _validated_evaluator_review(data.get("review"))
-    if review is None:
+    if review is not None:
+        text = _compact_evaluator_review(review)
+    elif (target in {"codex", "claude"} or data.get("text_only")) and isinstance(data.get("text"), str) and data["text"].strip():
+        text = data["text"].strip()[:DECISION_EVALUATOR_REVIEW_MAX_CHARS]
+    else:
         return None
-    text = _compact_evaluator_review(review)
-    entry = {
-        "target": "antigravity",
+    entry: dict[str, Any] = {
+        "target": target,
         "lane": "switchboard_evaluator",
         "resolved_model": str(data.get("model") or DECISION_EVALUATOR_DEFAULT_MODEL),
         "status": "completed",
         "response": text,
     }
+    if data.get("requested_effort"):
+        entry["requested_effort"] = data["requested_effort"]
+    if data.get("effective_effort"):
+        entry["effective_effort"] = data["effective_effort"]
+    if data.get("attestation"):
+        entry["attestation"] = data["attestation"]
+    if data.get("request_id"):
+        entry["request_id"] = str(data["request_id"])
     stored = {"entry": entry, "text": text}
     _DECISION_EVALUATOR_REVIEWS[(session_key, package_id)] = stored
     return stored
 
 
 def _decision_evaluator_store_failure(
-    session_key: str, package_id: str, model: str, response: str, request_id: str | None = None
+    session_key: str,
+    package_id: str,
+    model: str,
+    response: str,
+    request_id: str | None = None,
 ) -> None:
     # A review always wins over a failure marker.
     if _decision_evaluator_read_fresh(_decision_evaluator_review_path(session_key, package_id)):
         return
+    if not request_id:
+        pending = _decision_evaluator_read_fresh(_decision_evaluator_pending_path(session_key, package_id))
+        if pending and pending.get("request_id"):
+            request_id = str(pending["request_id"])
+    payload: dict[str, Any] = {
+        "work_package_id": package_id,
+        "model": model,
+        "created_at": utc_now(),
+        "status": "error",
+        "response": str(response)[:600],
+        "request_id": request_id,
+    }
     _decision_evaluator_write_json(
         _decision_evaluator_failure_path(session_key, package_id),
-        {
-            "work_package_id": package_id,
-            "model": model,
-            "created_at": utc_now(),
-            "status": "error",
-            "response": str(response)[:600],
-            "request_id": request_id,
-        },
+        payload,
     )
+    _decision_evaluator_clear_pending(session_key, package_id)
 
 
 def _decision_evaluator_load_failure(session_key: str, package_id: str) -> dict[str, Any] | None:
@@ -10880,16 +14062,19 @@ def _decision_evaluator_poll(request_id: str) -> dict[str, Any]:
 
 
 def _decision_evaluator_active_row(session_key: str, package_id: str) -> dict[str, Any] | None:
-    with db_connect() as conn:
-        conn.row_factory = sqlite3.Row
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM flash_requests WHERE task_kind = ? AND work_package_id = ? "
-                "AND status IN ('queued', 'running') ORDER BY created_at",
-                (DECISION_EVALUATOR_TASK_KIND, package_id),
-            ).fetchall()
-        ]
+    try:
+        with contextlib.closing(db_connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM flash_requests WHERE task_kind = ? AND work_package_id = ? "
+                    "AND status IN ('queued', 'running') ORDER BY created_at",
+                    (DECISION_EVALUATOR_TASK_KIND, package_id),
+                ).fetchall()
+            ]
+    except sqlite3.OperationalError:
+        return None
     for row in rows:
         if _flash_row_args(row).get("session_key") == session_key:
             return row
@@ -10920,14 +14105,16 @@ def _decision_evaluator_fail_row(row: Mapping[str, Any], reason: str) -> None:
     """Terminal failure: persist the marker (so nothing restarts the run automatically),
     then close the request row."""
     args = _flash_row_args(row)
+    rid = str(row.get("id") or "")
     try:
         _decision_evaluator_store_failure(
             str(args.get("session_key") or ""), str(row.get("work_package_id") or ""),
-            str(row.get("target_model") or ""), reason, str(row.get("id") or ""),
+            str(row.get("target_model") or ""), reason, rid,
         )
     except Exception as exc:  # noqa: BLE001
         log(f"decision evaluator failure marker write failed: {exc}")
-    _decision_evaluator_finalize(row, "error", {"status": "error", "response": reason, "outcome": "evaluator_failed"})
+    fail_payload: dict[str, Any] = {"status": "error", "response": reason, "outcome": "evaluator_failed"}
+    _decision_evaluator_finalize(row, "error", fail_payload)
 
 
 def _refresh_decision_evaluator_request(row: dict[str, Any]) -> dict[str, Any]:
@@ -11066,24 +14253,30 @@ def run_decision_evaluator_worker(request_id: str) -> dict[str, Any]:
         )
     except Exception as exc:  # noqa: BLE001
         raw = {"status": "error", "response": f"{type(exc).__name__}: {exc}"[:600]}
-    review = _validated_evaluator_review(raw.get("review")) if raw.get("status") == "completed" else None
+    review = (
+        _validated_evaluator_review(raw.get("review"))
+        if isinstance(raw, Mapping) and raw.get("status") == "completed"
+        else None
+    )
     if review is None:
-        reason = str(raw.get("response") or raw.get("error") or "Decision evaluator produced no review.")
+        reason = (
+            str(raw.get("response") or raw.get("error") or "") if isinstance(raw, Mapping) else ""
+        ) or "Decision evaluator produced no review."
         _decision_evaluator_fail_row(row, reason)
         return {"id": rid, "status": "error", "error": reason[:600]}
     try:
-        _decision_evaluator_store_review(session_key, package_id, model, review)
+        _decision_evaluator_store_review(
+            session_key, package_id, model, review, request_id=rid
+        )
     except Exception as exc:  # noqa: BLE001
         reason = f"Decision evaluator review could not be persisted: {type(exc).__name__}: {exc}"
         _decision_evaluator_fail_row(row, reason)
         return {"id": rid, "status": "error", "error": reason[:600]}
-    _decision_evaluator_finalize(
-        row, "completed",
-        {
-            "status": "ok", "response": _compact_evaluator_review(review), "outcome": "evaluator_completed",
-            "actual_model": raw.get("actual_model"), "model_attested": raw.get("model_attested"),
-        },
-    )
+    final_payload: dict[str, Any] = {
+        "status": "ok", "response": _compact_evaluator_review(review), "outcome": "evaluator_completed",
+        "actual_model": raw.get("actual_model"), "model_attested": raw.get("model_attested"),
+    }
+    _decision_evaluator_finalize(row, "completed", final_payload)
     return {"id": rid, "status": "completed"}
 
 
@@ -11313,10 +14506,15 @@ def _cap_decision_result(result: dict[str, Any], *, max_bytes: int = DECISION_CO
             error = item.get("error")
             if isinstance(error, str) and len(error) > 300:
                 item["error"] = error[:285].rstrip() + " ... [truncated]"
+    if size() > max_bytes:
+        for item in result.get("consultations") or []:
+            resp = item.get("response")
+            if isinstance(resp, str) and len(resp) > 400:
+                item["response"] = resp[:385].rstrip() + " ... [truncated]"
 
 
 def _record_decision_result(
-    args: Mapping[str, Any], result: dict[str, Any], statuses: list[str]
+    args: Mapping[str, Any], result: dict[str, Any], statuses: list[str], *, title: str
 ) -> None:
     try:
         event = record_agent_event(
@@ -11328,6 +14526,7 @@ def _record_decision_result(
             json.dumps(
                 {
                     "host": result["host"],
+                    "title": title,
                     "complexity": result["complexity"],
                     "status": result.get("status"),
                     # This is deliberately copied into the immutable parent event.
@@ -11352,6 +14551,7 @@ def _record_decision_result(
                         for item in result.get("consultations") or []
                     ],
                     "native_request": result.get("native_request"),
+                    "decision_mix": result.get("decision_mix"),
                     "handoff_notices": result["handoff_notices"],
                     "prompt_budget": result.get("prompt_budget"),
                     "budget_reason": result.get("budget_reason"),
@@ -11545,6 +14745,99 @@ def _reconcile_terminal_decision_request(request_id: str, row: Mapping[str, Any]
         }
 
 
+def _decision_evaluator_mode(settings: Any, complexity: str) -> str:
+    """Raw dict read for settings['decision'][<complexity>]['evaluator_mode']; 'all' or 'split'."""
+    if not isinstance(settings, Mapping):
+        return "split"
+    decision = settings.get("decision")
+    if not isinstance(decision, Mapping):
+        return "split"
+    tier = decision.get(complexity)
+    if not isinstance(tier, Mapping):
+        return "split"
+    raw = tier.get("evaluator_mode")
+    if isinstance(raw, str) and raw.strip().lower() == "all":
+        return "all"
+    return "split"
+
+
+def _select_panel_evaluator_slots(
+    eval_slots: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """Dedupe evaluator slots by (agent, model) and return at most 3 (slot_id, slot) pairs."""
+    selected: list[tuple[str, Mapping[str, Any]]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    seen_ids: set[str] = set()
+    for idx, slot in enumerate(eval_slots or []):
+        if not isinstance(slot, Mapping):
+            continue
+        slot_agent = str(slot.get("agent") or "").strip().lower()
+        if not slot_agent or slot_agent == "off":
+            continue
+        slot_model = str(slot.get("model") or "").strip().lower()
+        dedupe_key = (slot_agent, slot_model)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        raw_id = str(slot.get("id") or "").strip()
+        slot_id = raw_id or f"{slot_agent}-{slot_model or 'auto'}"
+        if slot_id in seen_ids:
+            base_id = slot_id
+            suffix = idx
+            slot_id = f"{base_id}-{suffix}"
+            while slot_id in seen_ids:
+                suffix += 1
+                slot_id = f"{base_id}-{suffix}"
+        seen_ids.add(slot_id)
+        selected.append((slot_id, slot))
+        if len(selected) >= 3:
+            break
+    return selected
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _combine_evaluator_reviews(
+    reviews: Sequence[tuple[str, str]],
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    """Combine labelled member reviews within DECISION_EVALUATOR_REVIEW_MAX_CHARS split evenly."""
+    if not reviews:
+        return ""
+    limit = DECISION_EVALUATOR_REVIEW_MAX_CHARS if max_bytes is None else max(1, int(max_bytes))
+    count = len(reviews)
+    per_member = max(1, (limit - max(0, count - 1)) // count)
+    trunc_marker = " ... [truncated]"
+    marker_bytes = len(trunc_marker.encode("utf-8"))
+    chunks: list[str] = []
+    for model_label, raw_text in reviews:
+        prefix = f"[{model_label}] "
+        body_raw = raw_text.strip()
+        full = prefix + body_raw
+        if len(full.encode("utf-8")) <= per_member:
+            chunks.append(full)
+            continue
+        prefix_bytes = len(prefix.encode("utf-8"))
+        if prefix_bytes + marker_bytes < per_member:
+            avail = per_member - prefix_bytes - marker_bytes
+            body = _truncate_utf8_bytes(body_raw, avail).rstrip()
+            chunks.append(prefix + body + trunc_marker)
+        elif marker_bytes < per_member:
+            avail = per_member - marker_bytes
+            chunks.append(_truncate_utf8_bytes(full, avail).rstrip() + trunc_marker)
+        else:
+            chunks.append(_truncate_utf8_bytes(full, per_member))
+    return "\n".join(chunks)
+
+
 def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
     """Consult the available flagship tier using one strictly bounded decision brief."""
     if os.environ.get("AGENT_BROKER_CHILD") == "1":
@@ -11565,7 +14858,9 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("complexity must be bounded, architecture, or critical")
     risk_flags = {
         normalize_lookup(item).replace(" ", "_")
-        for item in _decision_string_list(args.get("risk_flags"), "risk_flags", 8, item_max_chars=80)
+        for item in _decision_string_list(
+            args.get("risk_flags"), "risk_flags", 8, item_max_chars=80, tolerant=False
+        )
     }
     complexity_escalated = False
     if risk_flags & {normalize_lookup(item).replace(" ", "_") for item in DECISION_CRITICAL_RISK_FLAGS}:
@@ -11577,13 +14872,23 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
     # are untouched: options/evidence_refs/questions stay at 4/8/3).
     prompt_budget, budget_reason = _resolve_prompt_budget(args)
     decision_limits = _prompt_budget_decision_limits(prompt_budget)
+    size_warnings: list[str] = []
     brief = _normalized_decision_brief(
         args.get("brief"),
         brief_max_bytes=decision_limits["brief_bytes"],
         brief_max_tokens=decision_limits["brief_tokens"],
         evidence_excerpt_max_bytes=decision_limits["evidence_excerpt_bytes"],
         prompt_budget=prompt_budget,
+        warnings=size_warnings,
     )
+
+    def finish_decision(result: dict[str, Any]) -> dict[str, Any]:
+        if size_warnings:
+            result["size_warnings"] = size_warnings
+        _cap_decision_result(result, max_bytes=decision_limits["combined_bytes"])
+        return result
+
+    title = brief["decision"].splitlines()[0].strip()
     prompt = _decision_prompt(
         package_id, complexity, brief,
         max_bytes=decision_limits["provider_prompt_bytes"],
@@ -11599,59 +14904,779 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
     session_key = _decision_session_key(args, host_family)
     retry_unavailable = truthy(args.get("retry_unavailable"))
     native_capable = host_family in {"codex", "claude"}
-    native_chain = _flagship_chain(host_family, native=True) if native_capable else []
     native_value = args.get("native_consultation")
     consultations: list[dict[str, Any]] = []
     notices: list[str] = []
+    settings = _effective_owner_settings()
+    fable_mode = _decision_fable_mode(settings)
+    if fable_mode == "ask" and not isinstance(args.get("include_fable"), bool):
+        result = {
+            "status": "needs_owner_choice",
+            "policy_version": DECISION_POLICY_VERSION,
+            "work_package_id": package_id,
+            "host": {"vendor": host_family, "model": host_model},
+            "decision_session_key": session_key,
+            "session_id": session_key,
+            "complexity": complexity,
+            "complexity_escalated": complexity_escalated,
+            "question": "Include Fable (premium, answer under 250 words) in this decision?",
+            "instructions": (
+                "Ask the owner, then call consult_decision again with the same brief "
+                "and include_fable true or false; if the owner is away (unattended run), "
+                "use false."
+            ),
+            "consultations": [],
+            "handoff_notices": [],
+            "completion_notice": "Owner choice required before consulting any model.",
+            "authoritative": False,
+            "decision_owner": "host",
+            "prompt_budget": prompt_budget,
+        }
+        if budget_reason:
+            result["budget_reason"] = budget_reason
+        return finish_decision(result)
     fable_enabled = args.get("include_fable") is True or (
-        args.get("include_fable") is not False and _decision_fable_mode() == "default"
+        args.get("include_fable") is not False and fable_mode == "default"
     )
-    evaluator_model = _decision_evaluator_model(complexity)
-    review_key = (session_key, package_id)
+    decision_fable_never = (
+        fable_mode == "never"
+        or (isinstance(settings, Mapping) and (settings.get("decision") or {}).get("fable") == "never")
+    )
+
+    decision_mix: dict[str, Any] | None = None
+    eval_slot: Mapping[str, Any] | None = None
+    verdict_slot: Mapping[str, Any] | None = None
+    evaluator_mode = _decision_evaluator_mode(settings, complexity)
+    panel_slots: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(settings, Mapping):
+        revision = int(settings.get("revision") or 0)
+        eval_slots = owner_settings.decision_slots(settings, complexity, "evaluator")
+        verdict_slots = owner_settings.decision_slots(settings, complexity, "verdict")
+        if evaluator_mode == "all":
+            panel_slots = _select_panel_evaluator_slots(eval_slots)
+            eval_assign = None
+        else:
+            eval_assign = (
+                labour_mix.assign(
+                    None, f"decision:{complexity}:evaluator", eval_slots, revision, package_id, session_key
+                )
+                if eval_slots
+                else None
+            )
+        verdict_assign = (
+            labour_mix.assign(
+                None, f"decision:{complexity}:verdict", verdict_slots, revision, package_id, session_key
+            )
+            if verdict_slots
+            else None
+        )
+        if eval_assign is not None:
+            eval_slot = next(
+                (s for s in eval_slots if isinstance(s, Mapping) and str(s.get("id") or "") == str(eval_assign["slot_id"])),
+                {},
+            )
+        if verdict_assign is not None:
+            verdict_slot = next(
+                (s for s in verdict_slots if isinstance(s, Mapping) and str(s.get("id") or "") == str(verdict_assign["slot_id"])),
+                {},
+            )
+        if evaluator_mode == "all":
+            decision_mix = {
+                "complexity": complexity,
+                "evaluator_mode": "all",
+                "evaluator_slot": None,
+                "evaluator_slots": [sid for sid, _ in panel_slots],
+                "verdict_slot": verdict_assign["slot_id"] if verdict_assign else None,
+                "revision": revision,
+                "reused": bool(verdict_assign is not None and verdict_assign.get("reused")),
+            }
+        else:
+            decision_mix = {
+                "complexity": complexity,
+                "evaluator_slot": eval_assign["slot_id"] if eval_assign else None,
+                "verdict_slot": verdict_assign["slot_id"] if verdict_assign else None,
+                "revision": revision,
+                "reused": bool(
+                    (eval_assign is None or eval_assign.get("reused"))
+                    and (verdict_assign is None or verdict_assign.get("reused"))
+                    and (eval_assign is not None or verdict_assign is not None)
+                ),
+            }
+
+    evaluator_target = "antigravity"
+    evaluator_effort: str | None = None
+    evaluator_model: str | None = None
+    evaluator_family: str | None = None
+    evaluator_skip_notice: str | None = None
     review_text: str | None = None
+    review_target = "panel" if evaluator_mode == "all" else evaluator_target
     evaluator_pending: dict[str, Any] | None = None
-    stored_review = _decision_evaluator_load_review(session_key, package_id)
-    if stored_review:
-        consultations.append(dict(stored_review["entry"]))
-        review_text = stored_review["text"]
-        if evaluator_model is not None:
-            _FLAGSHIP_AVAILABILITY_LATCHES.pop((session_key, "antigravity", normalize_lookup(evaluator_model)), None)
+
+    if evaluator_mode != "all":
+        eval_agent = str((eval_slot or {}).get("agent") or "").strip().lower()
+        if eval_slot is not None and eval_agent in {"codex", "claude"}:
+            eval_model_word = str(eval_slot.get("model") or "").strip()
+            if eval_agent == host_family:
+                evaluator_model = None
+                evaluator_family = None
+                evaluator_skip_notice = (
+                    f"Decision evaluator {eval_model_word} is the host's own vendor; "
+                    "skipped (pick a cross-vendor evaluator in the dashboard)."
+                )
+            else:
+                evaluator_target = eval_agent
+                evaluator_family = eval_agent
+                evaluator_model = _resolve_decision_family_model(eval_agent, eval_model_word)
+                evaluator_effort = str(eval_slot.get("effort") or effort)
+                evaluator_skip_notice = None
+        else:
+            evaluator_model, evaluator_family, evaluator_skip_notice = _resolve_decision_evaluator_plan(
+                complexity, settings=settings, slot=eval_slot
+            )
+
+        review_target = evaluator_target
+        stored_review = _decision_evaluator_load_review(session_key, package_id)
+        if stored_review:
+            consultations.append(dict(stored_review["entry"]))
+            review_text = stored_review["text"]
+            review_target = str(stored_review["entry"].get("target") or "antigravity")
+            if evaluator_model is not None:
+                _FLAGSHIP_AVAILABILITY_LATCHES.pop((session_key, review_target, normalize_lookup(evaluator_model)), None)
+        elif evaluator_skip_notice:
+            notices.append(evaluator_skip_notice)
+
+    def _review_banner() -> str:
+        if review_target == "panel":
+            return f"Evaluator reviews:\n{review_text}"
+        if review_target == "antigravity":
+            return f"Evaluator review (Gemini 4): {review_text}"
+        return f"Evaluator review ({review_target}): {review_text}"
+
+    def _record_eval_failure(
+        eval_target: str,
+        eval_model: str,
+        raw: dict[str, Any],
+        key: tuple[str, str, str],
+        entry: dict[str, Any],
+        *,
+        eval_pkg_id: str | None = None,
+        persist_failure: bool = False,
+        request_id: str | None = None,
+    ) -> None:
+        failure, should_latch, kind = _decision_failure_kind(raw)
+        status = failure or "failed"
+        error = str(raw.get("response") or raw.get("error") or status)
+        entry["status"] = status
+        entry["response"] = error[:300]
+        if request_id and not entry.get("request_id"):
+            entry["request_id"] = request_id
+        consultations.append(entry)
+        notices.append(
+            f"Decision evaluator {eval_target}:{eval_model} ({status}) did not produce a review; "
+            "continuing to the final verdict."
+        )
+        if persist_failure and eval_pkg_id:
+            _decision_evaluator_store_failure(
+                session_key, eval_pkg_id, eval_model, error, str(request_id or "") or None,
+            )
+        if should_latch and eval_model:
+            _set_flagship_latch(key, kind or "plan", status, error)
+
+    def _finalize_cross_vendor_eval_result(
+        raw: dict[str, Any],
+        key: tuple[str, str, str],
+        entry: dict[str, Any],
+        *,
+        eval_pkg_id: str | None = None,
+        eval_target: str | None = None,
+        eval_model: str | None = None,
+        eval_effort: str | None = None,
+        update_review: bool = True,
+    ) -> tuple[str, str | None]:
+        nonlocal review_text, review_target, evaluator_pending
+        eff_pkg_id = eval_pkg_id or package_id
+        eff_target = eval_target or evaluator_target
+        eff_model = str(eval_model if eval_model is not None else evaluator_model)
+        eff_effort = eval_effort if eval_effort is not None else evaluator_effort
+        failure, should_latch, kind = _decision_failure_kind(raw)
+        raw_status = normalize_lookup(raw.get("status"))
+        if failure:
+            status = failure
+        elif raw_status in {"pending", "queued", "running"} or raw.get("async"):
+            status = "pending"
+        else:
+            status = "completed"
+        actual_model = raw.get("actual_model") or raw.get("responder_model")
+        attested = raw.get("model_attested")
+        if raw.get("actual_effort") or raw.get("effort"):
+            entry["effective_effort"] = raw.get("actual_effort") or raw.get("effort")
+        entry["attestation"] = "verified" if attested is True else ("unverified" if attested is False else "pending")
+        if actual_model:
+            entry["actual_model"] = actual_model
+        request_id = raw.get("request_id") or raw.get("id")
+        if request_id:
+            entry["request_id"] = request_id
+        if status == "completed":
+            raw_resp = str(raw.get("response") or "")
+            parsed = _validated_evaluator_review(raw_resp)
+            if parsed is not None:
+                text = _compact_evaluator_review(parsed)
+                _decision_evaluator_store_review(
+                    session_key,
+                    eff_pkg_id,
+                    eff_model,
+                    parsed,
+                    target=eff_target,
+                    request_id=str(request_id) if request_id else None,
+                )
+                entry["status"] = "completed"
+                entry["response"] = text
+                _DECISION_EVALUATOR_REVIEWS[(session_key, eff_pkg_id)] = {"entry": dict(entry), "text": text}
+            else:
+                text = raw_resp.strip()[:DECISION_EVALUATOR_REVIEW_MAX_CHARS]
+                _decision_evaluator_store_text_review(
+                    session_key,
+                    eff_pkg_id,
+                    eff_model,
+                    text,
+                    target=eff_target,
+                    requested_effort=eff_effort,
+                    effective_effort=entry.get("effective_effort"),
+                    attestation=entry.get("attestation"),
+                    request_id=str(request_id) if request_id else None,
+                )
+                entry["status"] = "completed"
+                entry["response"] = text
+            if update_review:
+                review_text = text
+                review_target = eff_target
+            consultations.append(entry)
+            _FLAGSHIP_AVAILABILITY_LATCHES.pop(key, None)
+            return "completed", text
+        if status == "pending":
+            _decision_evaluator_write_json(
+                _decision_evaluator_pending_path(session_key, eff_pkg_id),
+                {
+                    "request_id": request_id,
+                    "target": eff_target,
+                    "model": eff_model,
+                    "effort": eff_effort,
+                    "created_at": utc_now(),
+                },
+            )
+            entry["status"] = "pending"
+            entry["poll"] = raw.get("poll") or {
+                "tool": "request_result",
+                "request_id": request_id,
+                "wait_seconds": 180,
+            }
+            consultations.append(entry)
+            if update_review:
+                evaluator_pending = entry
+            _FLAGSHIP_AVAILABILITY_LATCHES.pop(key, None)
+            return "pending", None
+        error = str(raw.get("response") or raw.get("error") or status)
+        entry["status"] = status
+        entry["response"] = error[:300]
+        consultations.append(entry)
+        notices.append(
+            f"Decision evaluator {eff_target}:{eff_model} ({status}) did not produce a review; "
+            "continuing to the final verdict."
+        )
+        _decision_evaluator_store_failure(session_key, eff_pkg_id, eff_model, error, str(request_id or "") or None)
+        if should_latch:
+            _set_flagship_latch(key, kind or "plan", status, error)
+        return status, None
+
+    def _run_cross_vendor_eval_consult(
+        eval_pkg_id: str,
+        eval_target: str,
+        eval_model: str,
+        eval_effort: str | None,
+    ) -> dict[str, Any]:
+        eval_prompt = (
+            _DECISION_EVALUATOR_PROMPT
+            + f"\nLineage: {package_id}; complexity: {complexity}.\n\n"
+            + _render_decision_brief_compact(brief)
+        )
+        eval_call_args: dict[str, Any] = {
+            "project": args.get("project"),
+            "topic": args.get("topic"),
+            "prompt": eval_prompt,
+            "target_model": eval_model,
+            "effort": eval_effort,
+            "work_package_id": eval_pkg_id,
+            "title": title,
+            "complexity": complexity,
+            "task_kind": "consult",
+            "token_budget": min(2000, max(500, DECISION_BRIEF_MAX_TOKENS)),
+            "include_context_pack": False,
+            "include_task_contract": False,
+            "max_response_chars": DECISION_EVALUATOR_REVIEW_MAX_CHARS,
+            "_decision_internal_token": _DECISION_INTERNAL_TOKEN,
+        }
+        if eval_target == "claude":
+            eval_call_args["async"] = True
+            eval_call_args["new_chat"] = True
+        if eval_target == "codex" and truthy(args.get("outbound_reviewed")):
+            eval_call_args["outbound_reviewed"] = True
+        try:
+            return consult(eval_target, eval_call_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "response": f"{type(exc).__name__}: {exc}"}
+
+    panel_ran = False
+
+    def run_panel_evaluators() -> None:
+        nonlocal review_text, review_target, evaluator_pending, panel_ran
+        if panel_ran:
+            return
+        panel_ran = True
+        completed_reviews: list[tuple[str, str]] = []
+        pending_entries: list[dict[str, Any]] = []
+
+        for slot_id, slot in panel_slots:
+            member_pkg_id = f"{package_id}__{slot_id}"
+            slot_agent = str(slot.get("agent") or "").strip().lower()
+
+            stored = _decision_evaluator_load_review(session_key, member_pkg_id)
+            if stored:
+                entry = dict(stored["entry"])
+                consultations.append(entry)
+                model_label = str(entry.get("resolved_model") or "")
+                completed_reviews.append((model_label, stored["text"]))
+                _FLAGSHIP_AVAILABILITY_LATCHES.pop(
+                    (session_key, str(entry.get("target") or "antigravity"), normalize_lookup(model_label)),
+                    None,
+                )
+                continue
+
+            marker = _decision_evaluator_load_failure(session_key, member_pkg_id)
+            if marker is not None and retry_unavailable:
+                _decision_evaluator_clear_failure(session_key, member_pkg_id)
+                _decision_evaluator_clear_pending(session_key, member_pkg_id)
+                marker = None
+            if marker is not None:
+                m_target = "codex" if slot_agent == "codex" else ("claude" if slot_agent == "claude" else "antigravity")
+                m_model = str(marker.get("model") or slot.get("model") or "")
+                m_entry: dict[str, Any] = {
+                    "target": m_target,
+                    "lane": "switchboard_evaluator",
+                    "resolved_model": m_model,
+                }
+                _record_eval_failure(
+                    m_target,
+                    m_model,
+                    {"status": "error", "response": str(marker.get("response") or "evaluator failed")},
+                    (session_key, m_target, normalize_lookup(m_model)),
+                    m_entry,
+                    request_id=str(marker.get("request_id") or "") or None,
+                )
+                continue
+
+            pending_marker = _decision_evaluator_read_fresh(
+                _decision_evaluator_pending_path(session_key, member_pkg_id)
+            )
+            active_row = _decision_evaluator_active_row(session_key, member_pkg_id)
+            pending_rid = str((pending_marker or {}).get("request_id") or (active_row or {}).get("id") or "").strip()
+            if pending_rid:
+                found = None
+                try:
+                    found = _find_request(pending_rid)
+                except Exception:  # noqa: BLE001
+                    found = None
+                if found:
+                    table, row = found
+                    row = _refresh_stale_codex_request(table, row)
+                    p_target = str(
+                        (pending_marker or {}).get("target")
+                        or ("antigravity" if table == "flash_requests" else _REQUEST_KIND.get(table, "antigravity"))
+                    )
+                    p_model = str((pending_marker or {}).get("model") or row.get("target_model") or "")
+                    if not is_terminal_state(row.get("status")) and not row.get("response"):
+                        p_entry: dict[str, Any] = {
+                            "target": p_target,
+                            "lane": "switchboard_evaluator",
+                            "resolved_model": p_model,
+                            "status": "pending",
+                            "request_id": pending_rid,
+                            "poll": _decision_evaluator_poll(pending_rid),
+                        }
+                        if p_target in {"codex", "claude"}:
+                            p_entry["requested_effort"] = (pending_marker or {}).get("effort") or row.get("effort")
+                            p_entry["effective_effort"] = None
+                        consultations.append(p_entry)
+                        pending_entries.append(p_entry)
+                        continue
+                    _decision_evaluator_clear_pending(session_key, member_pkg_id)
+                    if table == "flash_requests":
+                        stored_now = _decision_evaluator_load_review(session_key, member_pkg_id)
+                        if stored_now:
+                            s_entry = dict(stored_now["entry"])
+                            if not s_entry.get("request_id"):
+                                s_entry["request_id"] = pending_rid
+                            consultations.append(s_entry)
+                            model_label = str(s_entry.get("resolved_model") or p_model)
+                            completed_reviews.append((model_label, stored_now["text"]))
+                            _FLAGSHIP_AVAILABILITY_LATCHES.pop(
+                                (session_key, "antigravity", normalize_lookup(model_label)), None
+                            )
+                            continue
+                        fail_now = _decision_evaluator_load_failure(session_key, member_pkg_id)
+                        if fail_now:
+                            f_model = str(fail_now.get("model") or p_model)
+                            f_entry: dict[str, Any] = {
+                                "target": "antigravity",
+                                "lane": "switchboard_evaluator",
+                                "resolved_model": f_model,
+                            }
+                            _record_eval_failure(
+                                "antigravity",
+                                f_model,
+                                {"status": "error", "response": str(fail_now.get("response") or "evaluator failed")},
+                                (session_key, "antigravity", normalize_lookup(f_model)),
+                                f_entry,
+                                request_id=str(fail_now.get("request_id") or pending_rid),
+                            )
+                            continue
+                        c_state = canonical_request_state(row.get("status"))
+                        if c_state == "completed":
+                            raw_resp = str(row.get("response") or "")
+                            parsed_env = None
+                            try:
+                                parsed_env = json.loads(raw_resp)
+                            except (TypeError, json.JSONDecodeError):
+                                parsed_env = None
+                            candidate_rev = (
+                                parsed_env.get("review")
+                                if isinstance(parsed_env, dict) and "review" in parsed_env
+                                else (
+                                    parsed_env.get("response")
+                                    if isinstance(parsed_env, dict) and "response" in parsed_env
+                                    else parsed_env
+                                )
+                            )
+                            parsed_rev = _validated_evaluator_review(candidate_rev)
+                            if parsed_rev is not None:
+                                stored_fb = _decision_evaluator_store_review(
+                                    session_key, member_pkg_id, p_model, parsed_rev,
+                                    request_id=pending_rid,
+                                )
+                                fb_text = stored_fb["text"]
+                                fb_entry: dict[str, Any] = {
+                                    "target": "antigravity",
+                                    "lane": "switchboard_evaluator",
+                                    "resolved_model": p_model,
+                                    "status": "completed",
+                                    "response": fb_text,
+                                    "request_id": pending_rid,
+                                }
+                            else:
+                                resp_text = (
+                                    str(parsed_env["response"])
+                                    if isinstance(parsed_env, dict) and parsed_env.get("response") is not None
+                                    else raw_resp
+                                )
+                                if not resp_text.strip():
+                                    e_entry: dict[str, Any] = {
+                                        "target": "antigravity",
+                                        "lane": "switchboard_evaluator",
+                                        "resolved_model": p_model,
+                                    }
+                                    _record_eval_failure(
+                                        "antigravity",
+                                        p_model,
+                                        {"status": "error", "response": "evaluator returned an empty response"},
+                                        (session_key, "antigravity", normalize_lookup(p_model)),
+                                        e_entry,
+                                        eval_pkg_id=member_pkg_id,
+                                        persist_failure=True,
+                                        request_id=pending_rid,
+                                    )
+                                    continue
+                                stored_fb = _decision_evaluator_store_text_review(
+                                    session_key,
+                                    member_pkg_id,
+                                    p_model,
+                                    resp_text,
+                                    target="antigravity",
+                                    request_id=pending_rid,
+                                )
+                                fb_entry = dict(stored_fb["entry"])
+                                fb_text = stored_fb["text"]
+                            consultations.append(fb_entry)
+                            completed_reviews.append((p_model, fb_text))
+                            continue
+                        f_entry = {
+                            "target": "antigravity",
+                            "lane": "switchboard_evaluator",
+                            "resolved_model": p_model,
+                        }
+                        _record_eval_failure(
+                            "antigravity",
+                            p_model,
+                            {"status": "error", "response": str(row.get("error") or row.get("response") or c_state)},
+                            (session_key, "antigravity", normalize_lookup(p_model)),
+                            f_entry,
+                            eval_pkg_id=member_pkg_id,
+                            persist_failure=True,
+                            request_id=pending_rid,
+                        )
+                        continue
+                    p_effort = (pending_marker or {}).get("effort") or row.get("effort")
+                    cv_entry: dict[str, Any] = {
+                        "target": p_target,
+                        "lane": "switchboard_evaluator",
+                        "resolved_model": p_model,
+                        "requested_effort": p_effort,
+                        "effective_effort": None,
+                    }
+                    raw_row = {
+                        "status": canonical_request_state(row.get("status")),
+                        "response": row.get("response"),
+                        "error": row.get("error"),
+                        "actual_model": row.get("responder_model"),
+                        "request_id": pending_rid,
+                    }
+                    st, done_text = _finalize_cross_vendor_eval_result(
+                        raw_row,
+                        (session_key, p_target, normalize_lookup(p_model)),
+                        cv_entry,
+                        eval_pkg_id=member_pkg_id,
+                        eval_target=p_target,
+                        eval_model=p_model,
+                        eval_effort=p_effort,
+                        update_review=False,
+                    )
+                    if st == "completed" and done_text is not None:
+                        completed_reviews.append((p_model, done_text))
+                    elif st == "pending":
+                        pending_entries.append(cv_entry)
+                    continue
+                if pending_marker and str(pending_marker.get("target") or "antigravity") == "antigravity":
+                    p_model = str(pending_marker.get("model") or "")
+                    p_entry = {
+                        "target": "antigravity",
+                        "lane": "switchboard_evaluator",
+                        "resolved_model": p_model,
+                        "status": "pending",
+                        "request_id": pending_rid,
+                        "poll": _decision_evaluator_poll(pending_rid),
+                    }
+                    consultations.append(p_entry)
+                    pending_entries.append(p_entry)
+                    continue
+                _decision_evaluator_clear_pending(session_key, member_pkg_id)
+
+            if slot_agent in {"codex", "claude"}:
+                eval_model_word = str(slot.get("model") or "").strip()
+                if slot_agent == host_family:
+                    notices.append(
+                        f"Decision evaluator {eval_model_word} is the host's own vendor; "
+                        "skipped (pick a cross-vendor evaluator in the dashboard)."
+                    )
+                    continue
+                m_model = _resolve_decision_family_model(slot_agent, eval_model_word)
+                m_effort = str(slot.get("effort") or effort)
+                m_key = (session_key, slot_agent, normalize_lookup(m_model))
+                active, void_notice = _latch_active(m_key)
+                if void_notice:
+                    notices.append(void_notice)
+                m_entry = {
+                    "target": slot_agent,
+                    "lane": "switchboard_evaluator",
+                    "resolved_model": m_model,
+                    "requested_effort": m_effort,
+                    "effective_effort": None,
+                }
+                if active and not retry_unavailable:
+                    latch = _FLAGSHIP_AVAILABILITY_LATCHES.get(m_key) or {}
+                    reason = latch.get("reason") or "provider unavailable for this session"
+                    m_entry["status"] = latch.get("status") or "skipped_unavailable"
+                    m_entry["response"] = str(reason)[:300]
+                    consultations.append(m_entry)
+                    notices.append(f"Skipped {slot_agent}:{m_model}: {reason}.")
+                    continue
+                raw_cv = _run_cross_vendor_eval_consult(member_pkg_id, slot_agent, m_model, m_effort)
+                st, done_text = _finalize_cross_vendor_eval_result(
+                    raw_cv,
+                    m_key,
+                    m_entry,
+                    eval_pkg_id=member_pkg_id,
+                    eval_target=slot_agent,
+                    eval_model=m_model,
+                    eval_effort=m_effort,
+                    update_review=False,
+                )
+                if st == "completed" and done_text is not None:
+                    completed_reviews.append((m_model, done_text))
+                elif st == "pending":
+                    pending_entries.append(m_entry)
+                continue
+
+            m_model, m_family, m_skip_notice = _resolve_decision_evaluator_plan(
+                complexity, settings=settings, slot=slot, check_cap=False
+            )
+            if m_model is None:
+                if m_skip_notice:
+                    notices.append(m_skip_notice)
+                continue
+            if host_family == "gemini" and (
+                normalize_lookup(host_model) == normalize_lookup(m_model)
+                or _decision_same_model("gemini", host_model, "gemini", m_model)
+            ):
+                continue
+            m_key = (session_key, "antigravity", normalize_lookup(m_model))
+            active, void_notice = _latch_active(m_key)
+            if void_notice:
+                notices.append(void_notice)
+            m_entry = {
+                "target": "antigravity",
+                "lane": "switchboard_evaluator",
+                "resolved_model": m_model,
+            }
+            if active and not retry_unavailable:
+                latch = _FLAGSHIP_AVAILABILITY_LATCHES.get(m_key) or {}
+                reason = latch.get("reason") or "provider unavailable for this session"
+                m_entry["status"] = latch.get("status") or "skipped_unavailable"
+                m_entry["response"] = str(reason)[:300]
+                consultations.append(m_entry)
+                notices.append(f"Skipped antigravity:{m_model}: {reason}.")
+                continue
+            if m_family in {"neon", "carbon"} and isinstance(settings, Mapping):
+                exp_entry = (settings.get("expensive_models") or {}).get(m_family) or {}
+                allowed = bool(exp_entry.get("allowed", True))
+                cap = exp_entry.get("weekly_cap")
+                cap_int = int(cap) if cap is not None else None
+                if not allowed or not labour_mix.reserve_expensive_call(None, m_family, cap_int):
+                    notices.append(
+                        f"Decision evaluator {m_family} skipped by the owner dashboard "
+                        "(disabled or weekly cap reached)."
+                    )
+                    continue
+            try:
+                queued = queue_decision_evaluator(
+                    m_model, brief, session_key=session_key, package_id=member_pkg_id, complexity=complexity
+                )
+            except Exception as exc:  # noqa: BLE001
+                queued = {"failed": True, "reason": f"{type(exc).__name__}: {exc}"[:600]}
+            if not isinstance(queued, Mapping):
+                queued = {"failed": True, "reason": "evaluator queue returned an invalid result"}
+            elif not queued.get("failed") and not str(queued.get("request_id") or "").strip():
+                queued = {"failed": True, "reason": "evaluator queue returned no request_id"}
+            if queued.get("failed"):
+                _record_eval_failure(
+                    "antigravity",
+                    m_model,
+                    {"status": "error", "response": str(queued.get("reason") or "evaluator failed")},
+                    m_key,
+                    m_entry,
+                    eval_pkg_id=member_pkg_id,
+                    persist_failure=True,
+                )
+                continue
+            request_id = str(queued["request_id"]).strip()
+            _decision_evaluator_write_json(
+                _decision_evaluator_pending_path(session_key, member_pkg_id),
+                {
+                    "request_id": request_id,
+                    "target": "antigravity",
+                    "model": m_model,
+                    "created_at": utc_now(),
+                },
+            )
+            m_entry["status"] = "pending"
+            m_entry["request_id"] = request_id
+            m_entry["poll"] = _decision_evaluator_poll(request_id)
+            consultations.append(m_entry)
+            pending_entries.append(m_entry)
+
+        if pending_entries:
+            evaluator_pending = pending_entries[0]
+        elif completed_reviews:
+            review_text = _combine_evaluator_reviews(completed_reviews) or None
+            review_target = "panel"
 
     def run_evaluator() -> None:
-        """Evaluator leg: reuse the stored review, else follow/start the background worker.
-        Never runs agy inline; at most one paid run per (session, work package)."""
+        """Evaluator leg: reuse the stored review, else follow/start the evaluator.
+        Never runs agy inline; at most one run per (session, work package)."""
         nonlocal review_text, evaluator_pending
+        if evaluator_mode == "all":
+            run_panel_evaluators()
+            return
         if review_text is not None or evaluator_model is None:
             return
-        if host_family == "gemini" and (
+        if evaluator_target == "antigravity" and host_family == "gemini" and (
             normalize_lookup(host_model) == normalize_lookup(evaluator_model)
             or _decision_same_model("gemini", host_model, "gemini", evaluator_model)
         ):
             return
-        key = (session_key, "antigravity", normalize_lookup(evaluator_model))
+        key = (session_key, evaluator_target, normalize_lookup(evaluator_model))
         active, void_notice = _latch_active(key)
         if void_notice:
             notices.append(void_notice)
         entry: dict[str, Any] = {
-            "target": "antigravity",
+            "target": evaluator_target,
             "lane": "switchboard_evaluator",
             "resolved_model": evaluator_model,
         }
+        if evaluator_target in {"codex", "claude"}:
+            entry["requested_effort"] = evaluator_effort
+            entry["effective_effort"] = None
         if active and not retry_unavailable:
             latch = _FLAGSHIP_AVAILABILITY_LATCHES.get(key) or {}
             reason = latch.get("reason") or "provider unavailable for this session"
             entry["status"] = latch.get("status") or "skipped_unavailable"
             entry["response"] = str(reason)[:300]
             consultations.append(entry)
-            notices.append(f"Skipped antigravity:{evaluator_model}: {reason}.")
+            notices.append(f"Skipped {evaluator_target}:{evaluator_model}: {reason}.")
             return
         marker = _decision_evaluator_load_failure(session_key, package_id)
         if marker is not None and retry_unavailable:
             _decision_evaluator_clear_failure(session_key, package_id)
             marker = None
+        if evaluator_target in {"codex", "claude"}:
+            pending_marker = _decision_evaluator_read_fresh(_decision_evaluator_pending_path(session_key, package_id))
+            if pending_marker and pending_marker.get("request_id"):
+                pending_rid = str(pending_marker["request_id"])
+                found = None
+                try:
+                    found = _find_request(pending_rid)
+                except Exception:  # noqa: BLE001
+                    found = None
+                if found:
+                    row = found[1]
+                    if not is_terminal_state(row.get("status")) and not row.get("response"):
+                        entry["status"] = "pending"
+                        entry["request_id"] = pending_rid
+                        entry["poll"] = _decision_evaluator_poll(pending_rid)
+                        consultations.append(entry)
+                        evaluator_pending = entry
+                        return
+                    _decision_evaluator_clear_pending(session_key, package_id)
+                    raw_row = {
+                        "status": canonical_request_state(row.get("status")),
+                        "response": row.get("response"),
+                        "error": row.get("error"),
+                        "actual_model": row.get("responder_model"),
+                        "request_id": pending_rid,
+                    }
+                    _finalize_cross_vendor_eval_result(raw_row, key, entry)
+                    return
+                _decision_evaluator_clear_pending(session_key, package_id)
+            if marker is not None:
+                raw_fail = {"status": "error", "response": str(marker.get("response") or "evaluator failed")}
+                _finalize_cross_vendor_eval_result(raw_fail, key, entry)
+                return
+            raw_cv = _run_cross_vendor_eval_consult(package_id, evaluator_target, evaluator_model, evaluator_effort)
+            _finalize_cross_vendor_eval_result(raw_cv, key, entry)
+            return
+
         raw: dict[str, Any] | None = None
+        eval_req_id: str | None = None
         if marker is not None:
             raw = {"status": "error", "response": str(marker.get("response") or "evaluator failed")}
+            eval_req_id = str(marker.get("request_id") or "").strip() or None
         else:
             try:
                 queued = queue_decision_evaluator(
@@ -11662,6 +15687,12 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
             if queued.get("failed"):
                 raw = {"status": "error", "response": str(queued.get("reason") or "evaluator failed")}
             else:
+                if (
+                    settings is not None
+                    and not queued.get("reused")
+                    and evaluator_family in {"neon", "carbon"}
+                ):
+                    labour_mix.record_expensive_call(None, evaluator_family)
                 request_id = str(queued["request_id"])
                 entry["status"] = "pending"
                 entry["request_id"] = request_id
@@ -11669,31 +15700,131 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
                 consultations.append(entry)
                 evaluator_pending = entry
                 return
-        failure, should_latch, kind = _decision_failure_kind(raw)
-        status = failure or "failed"
-        error = str(raw.get("response") or raw.get("error") or status)
-        entry["status"] = status
-        entry["response"] = error[:300]
-        consultations.append(entry)
-        notices.append(
-            f"Decision evaluator antigravity:{evaluator_model} ({status}) did not produce a review; "
-            "continuing to the final verdict."
+        _record_eval_failure(
+            "antigravity", evaluator_model, raw, key, entry,
+            request_id=eval_req_id,
         )
-        if should_latch:
-            _set_flagship_latch(key, kind or "plan", status, error)
+
+    # Resolve verdict target plan (drawn schema-2 slot replaces the default flagship chain).
+    verdict_drawn = bool(verdict_slot)
+    verdict_family = str((verdict_slot or {}).get("agent") or "").strip().lower()
+    verdict_model_word = str((verdict_slot or {}).get("model") or "").strip().lower()
+    is_drawn_fable = verdict_drawn and verdict_family == "claude" and verdict_model_word == "fable"
+    if is_drawn_fable:
+        fable_enabled = True
+    if decision_fable_never:
+        if is_drawn_fable or args.get("include_fable") is not False:
+            notices.append("Fable skipped by the owner dashboard (decision.fable=never).")
+        fable_enabled = False
+
+    verdict_effort: str | None = None
+    resolved_verdict_model: str | None = None
+    if verdict_drawn:
+        verdict_effort = str(verdict_slot.get("effort") or effort)
+        resolved_verdict_model = _resolve_decision_family_model(verdict_family, verdict_model_word)
+
+    native_slot_effort: str | None = None
+    cross_targets: list[dict[str, Any]] = []
+    if verdict_drawn and resolved_verdict_model is not None:
+        if is_drawn_fable and decision_fable_never:
+            native_chain: list[str] = []
+            eligible_native_chain: list[str] = []
+        elif verdict_family == host_family:
+            native_chain = [resolved_verdict_model]
+            eligible_native_chain = [resolved_verdict_model]
+            native_slot_effort = verdict_effort
+            if host_family == "codex" and fable_enabled:
+                claude_chain = _flagship_chain("claude")
+                if claude_chain:
+                    cross_targets.append({
+                        "family": "claude",
+                        "model": claude_chain[0],
+                        "effort": FABLE_COMPLEXITY_EFFORT[complexity],
+                        "chain": claude_chain,
+                    })
+        else:
+            cross_targets.append({
+                "family": verdict_family,
+                "model": resolved_verdict_model,
+                "effort": verdict_effort,
+                "chain": [resolved_verdict_model],
+            })
+            if host_family == "claude" and fable_enabled and verdict_family == "codex":
+                native_chain = _flagship_chain("claude", native=True)
+                eligible_native_chain = _chain_candidates_for_host(native_chain, host_family, host_model)
+                native_slot_effort = FABLE_COMPLEXITY_EFFORT[complexity]
+            else:
+                native_chain = []
+                eligible_native_chain = []
+                if verdict_family == "codex" and host_family == "gemini" and fable_enabled:
+                    claude_chain = _flagship_chain("claude")
+                    if claude_chain:
+                        cross_targets.append({
+                            "family": "claude",
+                            "model": claude_chain[0],
+                            "effort": FABLE_COMPLEXITY_EFFORT[complexity],
+                            "chain": claude_chain,
+                        })
+                elif verdict_family == "claude" and verdict_model_word != "fable" and host_family in {"codex", "gemini"} and fable_enabled:
+                    claude_chain = _flagship_chain("claude")
+                    if claude_chain:
+                        cross_targets.append({
+                            "family": "claude",
+                            "model": claude_chain[0],
+                            "effort": FABLE_COMPLEXITY_EFFORT[complexity],
+                            "chain": claude_chain,
+                        })
+    else:
+        native_chain = _flagship_chain(host_family, native=True) if native_capable else []
+        eligible_native_chain = _chain_candidates_for_host(native_chain, host_family, host_model) if native_capable else []
+        native_slot_effort = FABLE_COMPLEXITY_EFFORT[complexity] if host_family == "claude" else effort
+        legacy_targets = decision_consult_targets(host_family, host_model, complexity)
+        if not fable_enabled:
+            legacy_targets = [item for item in legacy_targets if item["family"] != "claude"]
+        for item in legacy_targets:
+            tfam = item["family"]
+            cross_targets.append({
+                "family": tfam,
+                "model": item["model"],
+                "effort": FABLE_COMPLEXITY_EFFORT[complexity] if tfam == "claude" else effort,
+                "chain": _flagship_chain(tfam),
+            })
+
+    def _next_eligible_native(start_after: str | None = None) -> dict[str, str] | None:
+        if not native_capable or not eligible_native_chain:
+            return None
+        started = start_after is None
+        for model in eligible_native_chain:
+            if not started:
+                if normalize_lookup(model) == normalize_lookup(start_after):
+                    started = True
+                continue
+            if session_key:
+                key = (session_key, host_family, normalize_lookup(model))
+                active, _void_notice = _latch_active(key)
+                if active and not retry_unavailable:
+                    continue
+            return {"family": host_family, "model": model}
+        return None
 
     def needs_native_result(candidate: dict[str, str], fallback_from: str | None = None) -> dict[str, Any]:
         adviser_instructions = _DECISION_ADVISER_INSTRUCTIONS
         if review_text and candidate["family"] in {"codex", "claude"}:
-            adviser_instructions += (
-                f" Evaluator review (Gemini 4): {review_text} You give the final verdict."
-            )
-        if candidate["family"] == "claude":
+            adviser_instructions += f" {_review_banner()} You give the final verdict."
+        is_fable_candidate = candidate["family"] == "claude" and (
+            "fable" in normalize_lookup(candidate["model"]) or not verdict_drawn
+        )
+        if is_fable_candidate:
             adviser_instructions += FABLE_ANSWER_LIMIT
-        candidate_effort = (
+        candidate_effort = native_slot_effort or (
             FABLE_COMPLEXITY_EFFORT[complexity]
             if candidate["family"] == "claude"
             else effort
+        )
+        followup_fable = (
+            f" and include_fable={str(args['include_fable']).lower()}"
+            if fable_mode == "ask" and isinstance(args.get("include_fable"), bool)
+            else ""
         )
         native_request: dict[str, Any] = {
             "lane": "native_same_vendor",
@@ -11717,7 +15848,7 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
                 "Spawn the named same-vendor flagship model as your native child agent, using ONLY "
                 "adviser_instructions plus the decision brief you already submitted -- nothing else -- "
                 "keeping the assembled prompt within max_prompt_bytes. Then call consult_decision "
-                "again with native_consultation."
+                f"again with native_consultation{followup_fable}."
             ),
         }
         if fallback_from:
@@ -11739,15 +15870,51 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
             "decision_owner": "host",
             "prompt_budget": prompt_budget,
         }
+        if decision_mix is not None:
+            result["decision_mix"] = dict(decision_mix)
         if budget_reason:
             result["budget_reason"] = budget_reason
-        _record_decision_result(args, result, [item["status"] for item in consultations] or ["needs_native_consultation"])
-        _cap_decision_result(result, max_bytes=decision_limits["combined_bytes"])
-        return result
+        _record_decision_result(
+            args, result, [item["status"] for item in consultations] or ["needs_native_consultation"], title=title
+        )
+        return finish_decision(result)
 
     def pending_evaluator_result() -> dict[str, Any]:
         assert evaluator_pending is not None
-        request_id = evaluator_pending["request_id"]
+        pending_rids = [
+            str(item["request_id"])
+            for item in consultations
+            if item.get("lane") == "switchboard_evaluator"
+            and item.get("status") == "pending"
+            and item.get("request_id")
+        ]
+        request_id = pending_rids[0] if pending_rids else evaluator_pending["request_id"]
+        followup_fable = (
+            f" and include_fable={str(args['include_fable']).lower()}"
+            if fable_mode == "ask" and isinstance(args.get("include_fable"), bool)
+            else ""
+        )
+        if len(pending_rids) > 1:
+            poll_calls = ", ".join(
+                f'request_result(request_id="{rid}", wait_seconds=180)' for rid in pending_rids
+            )
+            completion_notice = (
+                "The Gemini evaluators are running in the background (it can take many minutes). "
+                f"Poll {poll_calls} until all are terminal, "
+                "then call consult_decision again with the same work_package_id and brief"
+                + (" and your native_consultation" if native_value is not None else "")
+                + followup_fable
+                + " to continue. Do not re-run the evaluator or start another consultation meanwhile."
+            )
+        else:
+            completion_notice = (
+                "The Gemini evaluator is running in the background (it can take many minutes). "
+                f'Poll request_result(request_id="{request_id}", wait_seconds=180) until it is terminal, '
+                "then call consult_decision again with the same work_package_id and brief"
+                + (" and your native_consultation" if native_value is not None else "")
+                + followup_fable
+                + " to continue. Do not re-run the evaluator or start another consultation meanwhile."
+            )
         result = {
             "status": "pending",
             "policy_version": DECISION_POLICY_VERSION,
@@ -11759,51 +15926,63 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
             "complexity_escalated": complexity_escalated,
             "consultations": list(consultations),
             "handoff_notices": list(dict.fromkeys(notices)),
-            "completion_notice": (
-                "The Gemini evaluator is running in the background (it can take many minutes). "
-                f'Poll request_result(request_id="{request_id}", wait_seconds=180) until it is terminal, '
-                "then call consult_decision again with the same work_package_id and brief"
-                + (" and your native_consultation" if native_value is not None else "")
-                + " to continue. Do not re-run the evaluator or start another consultation meanwhile."
-            ),
+            "completion_notice": completion_notice,
             "authoritative": False,
             "decision_owner": "host",
             "prompt_budget": prompt_budget,
         }
+        if decision_mix is not None:
+            result["decision_mix"] = dict(decision_mix)
         if budget_reason:
             result["budget_reason"] = budget_reason
-        _record_decision_result(args, result, [item["status"] for item in consultations])
-        _cap_decision_result(result, max_bytes=decision_limits["combined_bytes"])
-        return result
+        _record_decision_result(args, result, [item["status"] for item in consultations], title=title)
+        return finish_decision(result)
 
     native_completed = False
-    run_native = native_capable and (host_family == "codex" or fable_enabled or native_value is not None)
+    if verdict_drawn:
+        run_native = native_capable and (bool(eligible_native_chain) or native_value is not None)
+    else:
+        run_native = native_capable and (host_family == "codex" or fable_enabled or native_value is not None)
     if run_native:
         if native_value is None:
             if host_family in {"codex", "claude"}:
                 run_evaluator()
                 if evaluator_pending is not None:
                     return pending_evaluator_result()
-            candidate = _next_chain_candidate(host_family, host_model, session_key, retry_unavailable)
+            candidate = _next_eligible_native()
             if candidate:
                 return needs_native_result(candidate)
-            # Only note an exhaustion when the host actually had eligible candidates
-            # (all latched); a host that IS the family's own frontier never had any,
-            # so it silently proceeds straight to cross-vendor as before.
-            if _chain_candidates_for_host(native_chain, host_family, host_model):
-                notices.append(
-                    f"Native {host_family} flagship chain is exhausted for this session; "
-                    "proceeding straight to cross-vendor consultation."
-                )
+            if eligible_native_chain:
+                if verdict_drawn and verdict_family == host_family:
+                    for latched_model in eligible_native_chain:
+                        latch_key = (session_key, host_family, normalize_lookup(latched_model))
+                        latch = _FLAGSHIP_AVAILABILITY_LATCHES.get(latch_key) or {}
+                        l_status = latch.get("status") or "skipped_unavailable"
+                        l_reason = latch.get("reason") or "provider unavailable for this session"
+                        consultations.append({
+                            "target": host_family,
+                            "lane": "native_same_vendor",
+                            "resolved_model": latched_model,
+                            "requested_effort": native_slot_effort,
+                            "effective_effort": None,
+                            "attestation": "not_run",
+                            "status": l_status,
+                        })
+                        notices.append(f"Skipped {host_family}:{latched_model}: {l_reason}.")
+                else:
+                    notices.append(
+                        f"Native {host_family} flagship chain is exhausted for this session; "
+                        "proceeding straight to cross-vendor consultation."
+                    )
         else:
-            native_effort = FABLE_COMPLEXITY_EFFORT[complexity] if host_family == "claude" else effort
+            if not eligible_native_chain and verdict_drawn:
+                raise ValueError("native_consultation is not expected for this host model")
+            native_effort = native_slot_effort or (
+                FABLE_COMPLEXITY_EFFORT[complexity] if host_family == "claude" else effort
+            )
             native_entry = _normalized_native_consultation(native_value, host_family, native_chain, native_effort)
             consultations.append(native_entry)
             matched_model = native_entry["resolved_model"]
-            # Carry forward the fallback history: any chain candidate that
-            # comes before the reported model and is still latched from an
-            # earlier turn in this session was skipped before the host ever
-            # got asked about it, so it belongs in this call's handoff too.
             if session_key:
                 matched_index = next(
                     (i for i, m in enumerate(native_chain) if normalize_lookup(m) == normalize_lookup(matched_model)),
@@ -11820,12 +15999,8 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
             native_completed = native_entry["status"] == "completed"
             if native_completed and not any(
                 normalize_lookup(candidate) == normalize_lookup(matched_model)
-                for candidate in _chain_candidates_for_host(native_chain, host_family, host_model)
+                for candidate in eligible_native_chain
             ):
-                # A report that completed but names a model at or below the
-                # host's own tier (e.g. an Opus host reporting an "opus"
-                # consult) is not a genuine flagship escalation -- record it,
-                # but do not let it suppress the cross-vendor leg.
                 native_completed = False
                 notices.append(
                     f"Native {host_family}:{matched_model} consultation is at or below the "
@@ -11842,40 +16017,41 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
                     reason = native_entry.get("error") or native_entry["native_status"]
                     kind = _classify_native_unavailable_kind(reason)
                     _set_flagship_latch(latch_key, kind, native_entry["status"], reason)
-                next_candidate = _next_chain_candidate(
-                    host_family, host_model, session_key, retry_unavailable, start_after=matched_model
-                )
+                next_candidate = _next_eligible_native(start_after=matched_model)
                 if next_candidate:
                     return needs_native_result(next_candidate, fallback_from=matched_model)
     elif native_value is not None:
         raise ValueError("native_consultation is not expected for this host model")
 
-    if host_family != "codex":
+    if evaluator_mode == "all" or not (run_native and host_family == "codex"):
         run_evaluator()
         if evaluator_pending is not None:
             return pending_evaluator_result()
-    targets = decision_consult_targets(host_family, host_model, complexity)
-    if host_family == "codex" and complexity == "bounded" and native_completed:
+    targets = list(cross_targets)
+    if (
+        not verdict_drawn
+        and host_family == "codex"
+        and complexity == "bounded"
+        and native_completed
+    ):
         targets = []
-    if not fable_enabled:
-        targets = [item for item in targets if item["family"] != "claude"]
 
     for target in targets:
         family = target["family"]
-        chain = _flagship_chain(family)
+        chain = list(target.get("chain") or _flagship_chain(family))
         attempt_model: str | None = target["model"]
+        target_effort = target.get("effort") or (FABLE_COMPLEXITY_EFFORT[complexity] if family == "claude" else effort)
         fallback_from: str | None = None
         while attempt_model is not None:
             key = (session_key, family, normalize_lookup(attempt_model))
             active, void_notice = _latch_active(key)
             if void_notice:
                 notices.append(void_notice)
-            target_effort = FABLE_COMPLEXITY_EFFORT[complexity] if family == "claude" else effort
             if active and not retry_unavailable:
                 latch = _FLAGSHIP_AVAILABILITY_LATCHES.get(key) or {}
                 status = latch.get("status") or "skipped_unavailable"
                 reason = latch.get("reason") or "provider unavailable for this session"
-                entry: dict[str, Any] = {
+                entry = {
                     "target": family,
                     "lane": "switchboard_cross_vendor",
                     "resolved_model": attempt_model,
@@ -11894,14 +16070,12 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
 
             leg_prompt = prompt
             if family in {"codex", "claude"} and review_text:
-                reviewed_prompt = (
-                    prompt + f"\nEvaluator review (Gemini 4): {review_text}\nGive the final verdict."
-                )
+                reviewed_prompt = prompt + f"\n{_review_banner()}\nGive the final verdict."
                 if len(reviewed_prompt.encode("utf-8")) <= decision_limits["provider_prompt_bytes"]:
                     leg_prompt = reviewed_prompt
                 else:
                     notices.append("Evaluator review omitted from the final prompt: provider prompt budget exceeded.")
-            if family == "claude":
+            if family == "claude" and ("fable" in normalize_lookup(attempt_model) or not verdict_drawn):
                 leg_prompt += FABLE_ANSWER_LIMIT
             call_args: dict[str, Any] = {
                 "project": args.get("project"),
@@ -11909,6 +16083,9 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
                 "prompt": leg_prompt,
                 "target_model": attempt_model,
                 "effort": target_effort,
+                "work_package_id": package_id,
+                "title": title,
+                "complexity": complexity,
                 "task_kind": "consult",
                 "token_budget": min(2000, max(500, DECISION_BRIEF_MAX_TOKENS)),
                 "include_context_pack": False,
@@ -11977,20 +16154,22 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
                 attempt_model = _chain_model_after(chain, attempt_model)
                 continue
 
-    host_is_final = host_family == "codex" and not _chain_candidates_for_host(
-        native_chain, host_family, host_model
+    host_is_final = (
+        not verdict_drawn
+        and host_family == "codex"
+        and not _chain_candidates_for_host(native_chain, host_family, host_model)
     )
     if review_text and not host_is_final:
         verdict_given = any(
-            item.get("target") in {"codex", "claude"} and item.get("status") in {"completed", "pending"}
+            item.get("target") in {"codex", "claude"}
+            and item.get("lane") != "switchboard_evaluator"
+            and item.get("status") in {"completed", "pending"}
             for item in consultations
         )
         if not verdict_given:
             notices.append(DECISION_FINAL_UNAVAILABLE_NOTICE)
 
     if host_family == "claude":
-        # A review picked up from the store sits first; keep the native Fable leg ahead of it,
-        # as when the evaluator used to run inline after the native leg.
         consultations.sort(key=lambda item: 0 if item.get("lane") == "native_same_vendor" else 1)
     statuses = [item["status"] for item in consultations]
     overall = _decision_overall_status(statuses)
@@ -12014,11 +16193,13 @@ def consult_decision(args: dict[str, Any]) -> dict[str, Any]:
         "decision_owner": "host",
         "prompt_budget": prompt_budget,
     }
+    if decision_mix is not None:
+        result["decision_mix"] = dict(decision_mix)
     if budget_reason:
         result["budget_reason"] = budget_reason
-    _record_decision_result(args, result, statuses)
-    _cap_decision_result(result, max_bytes=decision_limits["combined_bytes"])
-    return result
+    _record_decision_result(args, result, statuses, title=title)
+    _safe_ledger_call(_ledger_consult_decision, args, result)
+    return finish_decision(result)
 
 
 def get_history(
@@ -12648,6 +16829,8 @@ def record_work_memory(
                     "label": entry.label,
                 }
                 author_val = _tool_author(agent)
+                raw_origin = result.get("id") if isinstance(result, dict) else None
+                origin_id = project_notes.note_origin(raw_origin) if raw_origin is not None else None
                 note = project_notes.add_note(
                     cid,
                     outcome,
@@ -12656,6 +16839,7 @@ def record_work_memory(
                     evidence=evidence,
                     supersedes=supersedes,
                     author=author_val,
+                    origin_id=origin_id,
                 )
                 result["note_id"] = note["id"]
                 first_word = (agent or "agent").strip().split()[0][:20] if (agent or "agent").strip() else "agent"
@@ -12753,13 +16937,26 @@ def project_brief(
                 else:
                     trimmed_brief = cut
 
-            return {
+            out_get: dict[str, Any] = {
                 "ok": True,
                 "op": "get",
                 "project": cid,
                 "first_touch": ft,
                 "brief": trimmed_brief,
             }
+            if entry.start_here is None:
+                try:
+                    import project_atlas_registry
+
+                    raw_start = (project_atlas_registry.load_registry().get(cid) or {}).get("start_here")
+                    if isinstance(raw_start, str) and len(raw_start) > 160:
+                        out_get["warning"] = (
+                            f"start_here in projects.json is {len(raw_start)} characters; "
+                            "the limit is 160, so it is ignored. Shorten it."
+                        )
+                except Exception:
+                    pass
+            return out_get
 
         if op_str == "add":
             author_str = _tool_author(author)
@@ -13336,12 +17533,21 @@ def queue_codex_request(
     autorun: Any = None,
     mode: str | None = None,
     outbound_reviewed: Any = None,
+    *,
+    work_package_id: str | None = None,
+    title: str | None = None,
+    complexity: str | None = None,
+    max_response_chars: Any = None,
+    workspace_root: str | None = None,
 ) -> dict[str, Any]:
     stored_mode = normalize_codex_mode(mode, task_kind)
     init_db()
     if not prompt or not prompt.strip():
         raise ValueError("prompt is required")
     project_info = resolve_project(project)
+    ws_root = _existing_workspace_root(workspace_root)
+    if ws_root is not None:
+        project_info = ProjectInfo(project_info.name, ws_root)
     request_id = str(uuid.uuid4())
     now = utc_now()
     created_by = os.environ.get("AGENT_BROKER_CALLER") or "mcp-client"
@@ -13352,6 +17558,12 @@ def queue_codex_request(
     normalized_task_kind = normalize_task_kind(task_kind)
     stored_token_budget = int(token_budget or 0) or None
     stored_effort = normalize_effort_token(effort) or (str(effort).strip().lower() if effort else None)
+    stored_max_response_chars: int | None = None
+    if max_response_chars not in (None, ""):
+        try:
+            stored_max_response_chars = max(800, min(int(max_response_chars), MAX_CONSULT_RESPONSE_CHARS))
+        except (TypeError, ValueError):
+            stored_max_response_chars = None
     autorun_enabled = CODEX_QUEUE_AUTORUN if autorun is None else truthy(autorun)
     # Direct callers that name a model get the self-check guard too; route_agent_task
     # already prepends it, so skip if it's present to avoid double-injection.
@@ -13373,13 +17585,15 @@ def queue_codex_request(
             f"""
             SELECT id, project, root_path, topic, status, created_by, created_at, notified_at,
                    completed_at, target_model, strict_model, task_kind, token_budget, effort,
-                   worker_pid, worker_started_at, worker_completed_at, mode, outbound_reviewed
+                   worker_pid, worker_started_at, worker_completed_at, mode, outbound_reviewed,
+                   work_package_id, max_response_chars
             FROM codex_requests
             WHERE (lower(project) = lower(?) OR root_path = ?)
               AND ((topic IS NULL AND ? IS NULL) OR topic = ?)
               AND prompt = ?
               AND COALESCE(mode, 'read-only') = ?
               AND COALESCE(outbound_reviewed, 0) = ?
+              AND work_package_id IS ?
               AND status NOT IN ({failure_states_sql})
             ORDER BY created_at DESC
             LIMIT 1
@@ -13392,6 +17606,7 @@ def queue_codex_request(
                 clean_prompt,
                 stored_mode,
                 outbound_reviewed_flag,
+                work_package_id,
             ),
         ).fetchone()
         if existing:
@@ -13406,8 +17621,9 @@ def queue_codex_request(
             """
             INSERT INTO codex_requests (
                 id, project, root_path, topic, prompt, status, created_by, created_at,
-                target_model, strict_model, task_kind, token_budget, effort, mode, outbound_reviewed
-            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                target_model, strict_model, task_kind, token_budget, effort, mode, outbound_reviewed,
+                work_package_id, title, complexity, max_response_chars
+            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -13424,6 +17640,10 @@ def queue_codex_request(
                 stored_effort,
                 stored_mode,
                 outbound_reviewed_flag,
+                work_package_id,
+                scrub_surrogates(title),
+                complexity,
+                stored_max_response_chars,
             ),
         )
         conn.execute(
@@ -13460,6 +17680,7 @@ def queue_codex_request(
         "task_kind": normalized_task_kind,
         "token_budget": stored_token_budget,
         "effort": stored_effort,
+        "work_package_id": work_package_id,
         "mode": stored_mode,
         "outbound_reviewed": bool(outbound_reviewed_flag),
         "status": "running" if (async_worker or {}).get("started") else "queued",
@@ -13531,6 +17752,13 @@ def _broker_bridge_command(*args: str) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve()), "bridge", *args]
 
 
+def _independent_child_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a child env copy with PYINSTALLER_RESET_ENVIRONMENT=1 for independent spawns."""
+    env = dict(os.environ if base is None else base)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def _worker_recent_enough(row: dict[str, Any]) -> bool:
     if str(row.get("status") or "").lower() != "running":
         return False
@@ -13600,9 +17828,8 @@ def start_codex_request_worker(request_id: str) -> dict[str, Any]:
         creationflags = 0
         if os.name == "nt":
             creationflags = (
-                subprocess.CREATE_NEW_PROCESS_GROUP
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
         with out_path.open("ab") as fh:
             proc = subprocess.Popen(
@@ -13611,7 +17838,7 @@ def start_codex_request_worker(request_id: str) -> dict[str, Any]:
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=fh,
-                env=env,
+                env=_independent_child_env(env),
                 creationflags=creationflags,
             )
         with db_connect() as conn:
@@ -13670,6 +17897,8 @@ def run_codex_request_worker(request_id: str) -> dict[str, Any]:
         None,
     )
     started_at = utc_now()
+    ws_dir = _existing_workspace_root(data.get("root_path"))
+    codex_ws_kw: dict[str, Any] = {"workspace_root": ws_dir} if ws_dir is not None else {}
     codex_result = consult_codex(
         data.get("root_path") or data.get("project"),
         data.get("prompt") or "",
@@ -13678,9 +17907,25 @@ def run_codex_request_worker(request_id: str) -> dict[str, Any]:
         resolved_effort,
         CODEX_ASYNC_WORKER_TIMEOUT_SECONDS,
         outbound_reviewed=bool(data.get("outbound_reviewed")),
+        **codex_ws_kw,
     )
     response = codex_result.response
     status, error = _consult_status(response)
+    response_ref = None
+    raw_stream = getattr(codex_result, "raw_stream", None)
+    if raw_stream:
+        try:
+            response_ref = store_shared_context(
+                data.get("project"),
+                data.get("topic"),
+                raw_stream,
+                f"codex_stream:{rid}",
+                "codex_event_stream",
+                None,
+                redact=bool(error),
+            ).get("ref")
+        except Exception as exc:  # noqa: BLE001
+            log(f"codex raw stream stash failed for {rid}: {exc}")
     response = scrub_surrogates(response)
     error = scrub_surrogates(error)
     completed_at = utc_now()
@@ -13693,12 +17938,12 @@ def run_codex_request_worker(request_id: str) -> dict[str, Any]:
         cur = conn.execute(
             """
             UPDATE codex_requests
-            SET status = ?, response = ?, error = ?, responder = ?,
+            SET status = ?, response = ?, error = ?, response_ref = ?, responder = ?,
                 responder_model = ?, completed_at = ?, worker_completed_at = ?
             WHERE id = ? AND response IS NULL
               AND status NOT IN ('completed','error','cancelled','canceled','expired','failed')
             """,
-            (status, response, error, "codex-cli-worker", responder_model, completed_at, completed_at, rid),
+            (status, response, error, response_ref, "codex-cli-worker", responder_model, completed_at, completed_at, rid),
         )
         finalized = cur.rowcount == 1
     if not finalized:
@@ -13715,6 +17960,10 @@ def run_codex_request_worker(request_id: str) -> dict[str, Any]:
             "error" if error else "ok",
             error,
             started_at,
+            work_package_id=data.get("work_package_id"),
+            effort=data.get("effort"),
+            title=data.get("title"),
+            complexity=data.get("complexity"),
         )
     except Exception as exc:  # noqa: BLE001
         log(f"codex worker consultation history failed for {rid}: {exc}")
@@ -13742,6 +17991,9 @@ def run_codex_request_worker(request_id: str) -> dict[str, Any]:
         "actual_effort": codex_result.actual_effort,
         "model_attested": codex_result.model_attested,
     }
+    if response_ref:
+        result["response_ref"] = response_ref
+        result["raw_stream_ref"] = response_ref
     if effort_policy:
         result["effort_policy"] = effort_policy
     if error:
@@ -13837,9 +18089,8 @@ def start_claude_request_worker(request_id: str) -> dict[str, Any]:
         creationflags = 0
         if os.name == "nt":
             creationflags = (
-                subprocess.CREATE_NEW_PROCESS_GROUP
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
         with out_path.open("ab") as fh:
             proc = subprocess.Popen(
@@ -13848,7 +18099,7 @@ def start_claude_request_worker(request_id: str) -> dict[str, Any]:
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=fh,
-                env=env,
+                env=_independent_child_env(env),
                 creationflags=creationflags,
             )
         with db_connect() as conn:
@@ -13963,6 +18214,10 @@ def run_claude_request_worker(request_id: str) -> dict[str, Any]:
             "error" if error else "ok",
             error,
             started_at,
+            work_package_id=data.get("work_package_id"),
+            effort=data.get("effort"),
+            title=data.get("title"),
+            complexity=data.get("complexity"),
         )
     except Exception as exc:  # noqa: BLE001
         log(f"claude worker consultation history failed for {rid}: {exc}")
@@ -14014,13 +18269,23 @@ _FLASH_DANGER_MODES = {
 }
 
 
-def bounded_flash_async_timeout(value: Any = None) -> int:
-    """Per-call Flash async timeout, bounded to [240, 10800]; unset -> env default (3600)."""
+def _parse_positive_flash_async_timeout(value: Any = None) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
     try:
-        requested = int(str(value).strip()) if value is not None and str(value).strip() else 0
+        requested = int(text)
     except (TypeError, ValueError):
-        requested = 0
-    if requested <= 0:
+        return None
+    return requested if requested > 0 else None
+
+
+def bounded_flash_async_timeout(value: Any = None) -> int:
+    """Per-call Flash async timeout, bounded to [1800, 10800]; unset -> env default (3600)."""
+    requested = _parse_positive_flash_async_timeout(value)
+    if requested is None:
         requested = FLASH_ASYNC_DEFAULT_TIMEOUT_SECONDS
     return max(FLASH_ASYNC_MIN_TIMEOUT_SECONDS, min(requested, FLASH_ASYNC_MAX_TIMEOUT_SECONDS))
 
@@ -14180,7 +18445,13 @@ def queue_flash_request(flash_args: dict[str, Any], autorun: Any = None) -> dict
     if implementation_mode:
         _assert_no_flash_write_overlap(write_paths)
 
+    requested_timeout = _parse_positive_flash_async_timeout(flash_args.get("timeout_seconds"))
     timeout_seconds = bounded_flash_async_timeout(flash_args.get("timeout_seconds"))
+    timeout_raised_from = (
+        requested_timeout
+        if requested_timeout is not None and requested_timeout < timeout_seconds
+        else None
+    )
     try:
         max_response_chars = max(
             800,
@@ -14262,7 +18533,17 @@ def queue_flash_request(flash_args: dict[str, Any], autorun: Any = None) -> dict
     autorun_enabled = True if autorun is None else truthy(autorun)
     worker = start_flash_request_worker(request_id) if autorun_enabled else None
     started = bool((worker or {}).get("started"))
-    return {
+    note = (
+        f"Flash package runs in a detached worker ({timeout_seconds}s cap). Collect it with "
+        f'request_result(request_id="{request_id}", wait_seconds=180) and repeat until done; '
+        "running for many minutes is normal for implementation packages."
+    )
+    if timeout_raised_from is not None:
+        note += (
+            f" Raised timeout_seconds from {timeout_raised_from}s to {timeout_seconds}s "
+            "(the async minimum) so the detached worker is not killed prematurely."
+        )
+    response: dict[str, Any] = {
         "status": "running" if started else "queued",
         "async": True,
         "request_id": request_id,
@@ -14277,12 +18558,11 @@ def queue_flash_request(flash_args: dict[str, Any], autorun: Any = None) -> dict
         "timeout_seconds": timeout_seconds,
         "async_worker": worker,
         "poll": {"tool": "request_result", "request_id": request_id, "wait_seconds": 180},
-        "note": (
-            f"Flash package runs in a detached worker ({timeout_seconds}s cap). Collect it with "
-            f'request_result(request_id="{request_id}", wait_seconds=180) and repeat until done; '
-            "running for many minutes is normal for implementation packages."
-        ),
+        "note": note,
     }
+    if timeout_raised_from is not None:
+        response["timeout_raised_from"] = timeout_raised_from
+    return response
 
 
 def _flash_worker_recent_enough(row: Mapping[str, Any]) -> bool:
@@ -14348,9 +18628,8 @@ def start_flash_request_worker(request_id: str) -> dict[str, Any]:
         creationflags = 0
         if os.name == "nt":
             creationflags = (
-                subprocess.CREATE_NEW_PROCESS_GROUP
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
         with out_path.open("ab") as fh:
             proc = subprocess.Popen(
@@ -14368,7 +18647,7 @@ def start_flash_request_worker(request_id: str) -> dict[str, Any]:
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=fh,
-                env=env,
+                env=_independent_child_env(env),
                 creationflags=creationflags,
             )
         with contextlib.closing(db_connect()) as conn, conn:
@@ -14547,7 +18826,7 @@ def _refresh_flash_request(row: dict[str, Any]) -> dict[str, Any]:
         if elapsed > timeout + FLASH_ASYNC_STALE_GRACE_SECONDS:
             reason = (
                 f"Antigravity CLI timed out after {timeout} seconds: the async Flash worker exceeded its cap "
-                "without recording a result."
+                "without recording a result. Resend with a larger timeout_seconds or a smaller package."
             )
             failure_kind = "timeout_exceeded"
             kill_first = True
@@ -14638,20 +18917,25 @@ def _flash_finalize_result(rid: str, data: Mapping[str, Any], result: Any) -> di
     if not isinstance(result, dict):
         result = {"status": "error", "response": str(result)}
     result["request_id"] = rid
-    full = json.dumps(result, ensure_ascii=False, default=str)
     pretty_full = json.dumps(result, indent=1, ensure_ascii=False, default=str)
     response_ref = None
+    response_ref_truncated = False
     try:
-        response_ref = store_shared_context(
+        stored = store_shared_context(
             data.get("project"), data.get("topic"), pretty_full, f"flash_async:{rid}",
             "flash_async_result", None, redact=False,
-        ).get("ref")
+        )
+        response_ref = stored.get("ref")
+        response_ref_truncated = bool(stored.get("response_ref_truncated"))
     except Exception as exc:  # noqa: BLE001
         log(f"flash async result stash failed for {rid}: {exc}")
+    if response_ref_truncated:
+        result["response_ref_truncated"] = True
+    full = json.dumps(result, ensure_ascii=False, default=str)
     status = "completed" if result.get("status") in {"ok", "blocked", "failed"} else "error"
     error = None if status == "completed" else str(result.get("response") or result.get("reason") or "")[:2000]
     finalized = _flash_finalize_row(rid, status, full, error, response_ref, result.get("model"))
-    return {
+    out: dict[str, Any] = {
         "id": rid,
         "status": status if finalized else "superseded",
         "outcome": result.get("outcome"),
@@ -14659,6 +18943,9 @@ def _flash_finalize_result(rid: str, data: Mapping[str, Any], result: Any) -> di
         "response_chars": len(full),
         "response_ref": response_ref,
     }
+    if response_ref_truncated:
+        out["response_ref_truncated"] = True
+    return out
 
 
 def _flash_progress(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -14728,7 +19015,7 @@ def _flash_apply_guard_envelope(merged: dict[str, Any], row: Mapping[str, Any]) 
     return merged
 
 
-def _flash_request_result(row: dict[str, Any]) -> dict[str, Any]:
+def _flash_request_result(row: dict[str, Any], *, max_response_chars: Any = None) -> dict[str, Any]:
     rid = str(row.get("id") or "")
     state = canonical_request_state(row.get("status"))
     created_epoch = _iso_epoch(row.get("created_at"))
@@ -14777,18 +19064,22 @@ def _flash_request_result(row: dict[str, Any]) -> dict[str, Any]:
     for key in ("request_id", "work_package_id", "receipt"):
         if not merged.get(key):
             merged[key] = base[key]
+    pre_guard_disp = merged.get("disposition")
     try:
         merged = _flash_apply_guard_envelope(merged, row)
     except Exception as exc:  # noqa: BLE001
         log(f"flash apply guard failed for {rid}: {exc}")
+    if merged.get("disposition") != pre_guard_disp:
+        merged.pop("response_ref", None)
     merged["answered"] = True
     merged["completed_at"] = row.get("completed_at")
     if created_epoch and merged.get("elapsed_seconds") is None:
         merged["elapsed_seconds"] = max(0, (_iso_epoch(row.get("completed_at")) or int(time.time())) - created_epoch)
-    if row.get("response_ref") and not merged.get("response_ref"):
+    if row.get("response_ref") and not merged.get("response_ref") and merged.get("disposition") == pre_guard_disp:
         merged["response_ref"] = row.get("response_ref")
-    return apply_response_envelope_budget(
-        merged, row.get("max_response_chars"), row.get("project"), row.get("topic"), "request_result:flash"
+    effective_budget = max_response_chars if max_response_chars not in (None, "") else row.get("max_response_chars")
+    return _apply_ingress_capped_response_budget(
+        merged, effective_budget, row.get("project"), row.get("topic"), "request_result:flash"
     )
 
 
@@ -15166,24 +19457,48 @@ def request_status(request_id: str, wait_seconds: Any = None) -> dict[str, Any]:
     return status_payload
 
 
-def request_result(request_id: str, wait_seconds: Any = None) -> dict[str, Any]:
+def request_result(request_id: str, wait_seconds: Any = None, max_response_chars: Any = None) -> dict[str, Any]:
     """Read-only: return the recorded answer for a request, or its current state if it has
     not been answered yet. With wait_seconds > 0, long-poll (single call) until the answer
     lands or the bounded deadline passes — the reliable way for a turn-based MCP caller to
     collect a pending consult without ending its turn empty-handed."""
+    result = _request_result_impl(
+        request_id, wait_seconds=wait_seconds, max_response_chars=max_response_chars
+    )
+    _safe_ledger_call(_ledger_request_result, str(request_id or "").strip(), result)
+    return result
+
+
+def _request_result_impl(request_id: str, wait_seconds: Any = None, max_response_chars: Any = None) -> dict[str, Any]:
     init_db()
     rid = str(request_id or "").strip()
     if not rid:
         raise ValueError("request_id is required")
+    if rid.startswith("panel:"):
+        return _panel_request_result(
+            rid,
+            wait_seconds=wait_seconds,
+            max_response_chars=max_response_chars,
+        )
     polled = _poll_request(rid, wait_seconds)
     if not polled:
         return {"id": rid, "found": False, "error": "unknown request id"}
     table, row = polled
     if table == "flash_requests":
-        return _flash_request_result(row)
+        return _flash_request_result(row, max_response_chars=max_response_chars)
     decision_update = _reconcile_terminal_decision_request(rid, row)
     response = row.get("response")
+    raw_stream_ref = row.get("response_ref")
     state = canonical_request_state(row.get("status"))
+    if table == "codex_requests" and response:
+        response, raw_stream_ref = _normalize_codex_response_and_ref(
+            response,
+            raw_stream_ref,
+            row.get("project"),
+            row.get("topic"),
+            f"request_result:codex_stream:{rid}",
+            redact=(state != "completed"),
+        )
     created_epoch = _iso_epoch(row.get("created_at"))
     elapsed = max(0, int(time.time()) - created_epoch) if created_epoch else None
     pending_note = None
@@ -15198,10 +19513,11 @@ def request_result(request_id: str, wait_seconds: Any = None) -> dict[str, Any]:
             pending_note += "Max/xhigh-effort Codex frontier consults can take several minutes — this is normal, not a hang. "
         pending_note += f'Call request_result(request_id="{rid}", wait_seconds=180) to wait for it.'
     status = "ok" if state == "completed" and not str(response or "").startswith(CONSULT_FAILURE_PREFIXES) else ("pending" if not response else "error")
+    kind = _REQUEST_KIND.get(table, table)
     result = {
         "id": rid,
         "found": True,
-        "kind": _REQUEST_KIND.get(table, table),
+        "kind": kind,
         "status": status,
         "state": state,
         "answered": bool(response),
@@ -15212,8 +19528,16 @@ def request_result(request_id: str, wait_seconds: Any = None) -> dict[str, Any]:
         "response": response or None,
         "note": pending_note,
     }
+    if raw_stream_ref:
+        result["raw_stream_ref"] = raw_stream_ref
+        result["response_ref"] = raw_stream_ref
     if decision_update:
         result["decision_update"] = decision_update
+    if response:
+        effective_budget = max_response_chars if max_response_chars not in (None, "") else row.get("max_response_chars")
+        return _apply_ingress_capped_response_budget(
+            result, effective_budget, row.get("project"), row.get("topic"), f"request_result:{kind}"
+        )
     return result
 
 
@@ -15307,7 +19631,7 @@ def _debate_resolve(side: str, config: dict[str, Any]) -> tuple[str, str | None]
     if s in ("codex", "gpt", "openai", "chatgpt"):
         return ("codex", discover_codex(config))
     if s in ("claude", "opus", "sonnet", "anthropic"):
-        return ("claude", find_executable(config, "claude_path", ["claude", "claude.cmd", "claude.ps1"]))
+        return ("claude", discover_claude_cli(config))
     raise ValueError(f"unsupported debate side: {side!r} (use 'codex' or 'claude')")
 
 
@@ -15648,6 +19972,10 @@ def queue_claude_request(
     cli_model: str | None = None,
     autorun: Any = None,
     mode: str | None = None,
+    *,
+    work_package_id: str | None = None,
+    title: str | None = None,
+    complexity: str | None = None,
 ) -> dict[str, Any]:
     """Queue a Claude request: write the inbox markdown (UI delivery path) AND, when the
     target resolves to a Claude-CLI model, start a detached CLI worker (v1.0.19) so the
@@ -15703,8 +20031,9 @@ def queue_claude_request(
             """
             INSERT INTO claude_requests (
                 id, project, root_path, topic, prompt, status, created_by, created_at,
-                target_model, strict_model, task_kind, token_budget, effort, cli_model, mode
-            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                target_model, strict_model, task_kind, token_budget, effort, cli_model, mode,
+                work_package_id, title, complexity
+            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -15721,6 +20050,9 @@ def queue_claude_request(
                 stored_effort,
                 stored_cli_model,
                 stored_mode,
+                work_package_id,
+                scrub_surrogates(title),
+                complexity,
             ),
         )
         conn.execute(
@@ -15773,6 +20105,7 @@ def queue_claude_request(
         "task_kind": normalize_task_kind(task_kind),
         "token_budget": int(token_budget or 0) or None,
         "effort": stored_effort,
+        "work_package_id": work_package_id,
         "cli_model": stored_cli_model,
         "mode": stored_mode,
         "inbox_files": written,
@@ -16089,6 +20422,2360 @@ def _apply_retry_latch_outcome(retry_latch_key: tuple[str, str, str] | None, res
         _set_flagship_latch(retry_latch_key, kind or "plan", failure_status, error)
 
 
+_LABOUR_MIX_TASK_KINDS = frozenset({
+    "research",
+    "search",
+    "quick_check",
+    "implementation",
+    "implementation_plan",
+    "bug_hunt",
+})
+_LABOUR_MIX_READER_TASK_KINDS = frozenset({"research", "search", "quick_check"})
+_LABOUR_MIX_GENERIC_ALIASES = frozenset({
+    "",
+    "default",
+    "current",
+    "current selected model",
+    "antigravity",
+    "gemini",
+    "gemini flash",
+    "gemini flash high",
+    "flash",
+    "flash high",
+    "gemini hydrogen",
+    "gemini hydrogen high",
+    "hydrogen",
+    "hydrogen high",
+    "workhorse",
+})
+_NATIVE_ROLE_MAP = {
+    "claude": {"reader": "Explore", "workhorse": "economy-worker"},
+    "codex": {"reader": "explorer", "workhorse": "worker"},
+}
+
+
+def _caller_host_for_labour_mix() -> str | None:
+    """Detect caller host (claude|codex|gemini) from AGENT_BROKER_CALLER or MCP clientInfo."""
+    caller = normalize_lookup(f"{os.environ.get('AGENT_BROKER_CALLER') or ''} {_MCP_CLIENT_NAME}")
+    if re.search(r"\b(?:codex|openai)\b", caller):
+        return "codex"
+    if re.search(r"\bclaude\b", caller):
+        return "claude"
+    if re.search(r"\b(?:gemini|antigravity)\b", caller):
+        return "gemini"
+    return None
+
+
+def _is_generic_antigravity_workhorse_request(model: Any) -> bool:
+    norm = normalize_lookup(model)
+    if not norm:
+        return True
+    if re.search(r"\d", norm):
+        return False
+    return norm in _LABOUR_MIX_GENERIC_ALIASES
+
+
+def _is_neon_model_request(model: Any) -> bool:
+    norm = normalize_lookup(model)
+    return bool(norm and "neon" in norm.split())
+
+
+_ANTIGRAVITY_BARE_FAMILY_RE = re.compile(r"^(?:gemini\s+)?([a-z]+)$")
+
+
+def _antigravity_live_models() -> list[dict[str, Any]]:
+    models: list[dict[str, Any]]
+    if discover_antigravity_models is not _ORIG_DISCOVER_ANTIGRAVITY_MODELS:
+        try:
+            models = list(discover_antigravity_models() or [])
+        except Exception:  # noqa: BLE001
+            models = []
+    elif list_agent_models is not _ORIG_LIST_AGENT_MODELS:
+        try:
+            cat = list_agent_models("antigravity") or {}
+            models = list((cat.get("catalogs") or {}).get("antigravity", {}).get("models") or [])
+        except Exception:  # noqa: BLE001
+            models = []
+    elif resolve_model_request is not _ORIG_RESOLVE_MODEL_REQUEST:
+        models = []
+    else:
+        try:
+            models = list(discover_antigravity_models() or [])
+        except Exception:  # noqa: BLE001
+            models = []
+    return [
+        item
+        for item in models
+        if isinstance(item, Mapping) and item.get("source") == "antigravity-cli"
+    ]
+
+
+def _codex_catalog_for_clamping() -> list[dict[str, Any]]:
+    if discover_codex_models is not _ORIG_DISCOVER_CODEX_MODELS:
+        try:
+            return list(discover_codex_models() or [])
+        except Exception:  # noqa: BLE001
+            return []
+    if list_agent_models is not _ORIG_LIST_AGENT_MODELS:
+        try:
+            cat = list_agent_models("codex") or {}
+            return list((cat.get("catalogs") or {}).get("codex", {}).get("models") or [])
+        except Exception:  # noqa: BLE001
+            return []
+    if resolve_model_request is not _ORIG_RESOLVE_MODEL_REQUEST:
+        return []
+    try:
+        return list(discover_codex_models() or [])
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _extract_codex_supported_levels(entry: Mapping[str, Any]) -> list[str]:
+    raw = entry.get("supported_reasoning_levels")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    levels: list[str] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            val = item.get("effort") or item.get("level") or item.get("id")
+        elif isinstance(item, str):
+            val = item
+        else:
+            val = None
+        tok = str(val or "").strip().lower()
+        if tok and tok not in levels:
+            levels.append(tok)
+    return levels
+
+
+def _clamp_codex_slot_effort(
+    model_id: str,
+    requested_effort: str | None,
+    catalog: list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Clamp `requested_effort` against a Codex model's supported_reasoning_levels."""
+    if not model_id or not requested_effort or not catalog:
+        return requested_effort, None
+    req = str(requested_effort).strip().lower()
+    if req == "top":
+        req = "max"
+    entry = next(
+        (
+            item
+            for item in catalog
+            if isinstance(item, Mapping)
+            and str(item.get("id") or "").strip().lower() == model_id.lower()
+        ),
+        None,
+    )
+    if entry is None:
+        entry = _codex_family_request(normalize_lookup(model_id), catalog)
+    if entry is None:
+        entry = next(
+            (
+                item
+                for item in catalog
+                if isinstance(item, Mapping)
+                and any(
+                    str(alias or "").strip().lower() == model_id.lower()
+                    for alias in (item.get("aliases") or [])
+                )
+            ),
+            None,
+        )
+    if entry is None:
+        return requested_effort, None
+    supported = _extract_codex_supported_levels(entry)
+    if not supported:
+        return requested_effort, None
+    if req in supported:
+        return req, None
+    default_lvl = str(entry.get("default_reasoning_level") or "").strip().lower() or None
+    req_rank = _CODEX_TIER_RANK.get(req)
+    below = [
+        lvl
+        for lvl in supported
+        if req_rank is not None and _CODEX_TIER_RANK.get(lvl, -1) < req_rank
+    ]
+    if below:
+        chosen = max(below, key=lambda lvl: _CODEX_TIER_RANK[lvl])
+    elif default_lvl:
+        chosen = default_lvl
+    else:
+        chosen = min(supported, key=lambda lvl: _CODEX_TIER_RANK.get(lvl, 999))
+    return chosen, (req if chosen != req else None)
+
+
+def _clamp_antigravity_slot_model(
+    model: Any, effort: Any
+) -> tuple[str, str | None, str | None]:
+    """Resolve and clamp an antigravity mix slot model using the live catalog."""
+    raw = str(model or "").strip()
+    req_effort = str(effort or "").strip().lower() or None
+    eff = req_effort or "high"
+    if not raw:
+        return raw, req_effort, None
+    norm = normalize_lookup(raw)
+    is_flash = norm in {"flash", "gemini flash"}
+    if not is_flash and (norm in GENERIC_MODEL_REQUESTS or norm in {"neon", "gemini neon"}):
+        return raw, req_effort, None
+    live_models = _antigravity_live_models()
+    fam_match = None if is_flash else _ANTIGRAVITY_BARE_FAMILY_RE.fullmatch(norm)
+    if is_flash or fam_match:
+        fam = "flash" if is_flash else fam_match.group(1)
+        pat = re.compile(
+            rf"^gemini-([0-9]+(?:\.[0-9]+)*)-{re.escape(fam)}-(minimal|low|medium|high|xhigh|max)$",
+            re.I,
+        )
+        by_ver: dict[tuple[int, ...], dict[str, str]] = {}
+        for item in live_models:
+            item_id = str(item.get("id") or "").strip()
+            m = pat.fullmatch(item_id)
+            if not m:
+                continue
+            ver = tuple(int(part) for part in m.group(1).split("."))
+            tier = m.group(2).lower()
+            by_ver.setdefault(ver, {})[tier] = item_id
+        if not by_ver:
+            return raw, req_effort, None
+        matching_vers = [ver for ver, tiers in by_ver.items() if eff in tiers]
+        if matching_vers:
+            best_ver = max(matching_vers)
+            return by_ver[best_ver][eff], (eff if req_effort else None), None
+        newest_ver = max(by_ver)
+        chosen_id, chosen_tier = _pick_clamped_tier(eff, by_ver[newest_ver], _SLOT_TIER_RANK)
+        clamped_from = req_effort if (req_effort and chosen_tier != req_effort) else None
+        return chosen_id, chosen_tier, clamped_from
+
+    suf_match = _ANTIGRAVITY_SLOT_TIER_SUFFIX_RE.search(raw)
+    if suf_match:
+        base = raw[: suf_match.start()]
+        suf_tier = suf_match.group(1).lower()
+        live_exact = next(
+            (
+                str(item.get("id") or "").strip()
+                for item in live_models
+                if str(item.get("id") or "").strip().lower() == raw.lower()
+            ),
+            None,
+        )
+        if live_exact:
+            return live_exact, (req_effort or suf_tier), None
+        tier_pat = re.compile(
+            rf"^{re.escape(base)}-(minimal|low|medium|high|xhigh|max)$", re.I
+        )
+        live_tiers: dict[str, str] = {}
+        for item in live_models:
+            item_id = str(item.get("id") or "").strip()
+            m = tier_pat.fullmatch(item_id)
+            if m:
+                live_tiers[m.group(1).lower()] = item_id
+        if not live_tiers:
+            return raw, req_effort, None
+        target_req = req_effort or suf_tier
+        chosen_id, chosen_tier = _pick_clamped_tier(target_req, live_tiers, _SLOT_TIER_RANK)
+        clamped_from = req_effort if (req_effort and chosen_tier != req_effort) else None
+        return chosen_id, chosen_tier, clamped_from
+
+    tier_pat = re.compile(
+        rf"^{re.escape(raw)}-(minimal|low|medium|high|xhigh|max)$", re.I
+    )
+    live_tiers = {}
+    for item in live_models:
+        item_id = str(item.get("id") or "").strip()
+        m = tier_pat.fullmatch(item_id)
+        if m:
+            live_tiers[m.group(1).lower()] = item_id
+    if live_tiers:
+        chosen_id, chosen_tier = _pick_clamped_tier(eff, live_tiers, _SLOT_TIER_RANK)
+        clamped_from = req_effort if (req_effort and chosen_tier != req_effort) else None
+        return chosen_id, chosen_tier, clamped_from
+    return raw, req_effort, None
+
+
+def _resolve_antigravity_slot_model(model: Any, effort: Any) -> str:
+    """Resolve an antigravity mix slot model using the live catalog."""
+    resolved_model, _eff, _clamped = _clamp_antigravity_slot_model(model, effort)
+    return resolved_model
+
+
+def _existing_workspace_root(value: Any) -> str | None:
+    """Return resolved directory path string when `value` points to an existing directory."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        candidate = Path(raw).expanduser()
+        if candidate.exists() and candidate.is_dir():
+            return str(candidate.resolve())
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
+def _normalize_mix_effort_token(value: Any) -> str | None:
+    """Normalize an effort value to canonical lowercase level while keeping 'max'."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    if raw in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+        return raw
+    canon = normalize_effort_token(raw)
+    if canon == "top":
+        return "max" if raw in {"max", "maximum", "top", "highest", "ultra"} else raw
+    return canon or raw
+
+
+def _apply_labour_mix_effort_metadata(
+    meta: dict[str, Any] | None,
+    *,
+    caller_effort: str | None,
+    slot_effort: str | None,
+    effective_effort: str | None,
+) -> None:
+    """Record caller/slot/effective effort on labour_mix metadata when changed or slot-supplied."""
+    if meta is None:
+        return
+    eff_caller = _normalize_mix_effort_token(caller_effort)
+    eff_slot = _normalize_mix_effort_token(slot_effort)
+    eff_final = _normalize_mix_effort_token(effective_effort)
+    if (eff_caller is not None and eff_final != eff_caller) or (
+        eff_caller is None and eff_slot is not None
+    ):
+        meta["caller_effort"] = eff_caller
+        meta["slot_effort"] = eff_slot
+        meta["effective_effort"] = eff_final
+        if eff_caller is not None and eff_final != eff_caller:
+            meta["effort_overridden_from"] = eff_caller
+
+
+def _labour_mix_metadata(
+    host: str,
+    assignment: Mapping[str, Any],
+    *,
+    lane: str | None = None,
+    note: str | None = None,
+    slot_percent: int | None = None,
+) -> dict[str, Any]:
+    slot_id = assignment["slot_id"]
+    reused = bool(assignment.get("reused"))
+    mix_label = "review mix" if lane == "review" else "labour mix"
+    pct_text = f" ({slot_percent}%)" if slot_percent is not None else ""
+    action_text = "reused assignment" if reused else "chosen by weighted rotation"
+    meta: dict[str, Any] = {
+        "host": host,
+        "slot_id": slot_id,
+        "assignment_id": assignment["assignment_id"],
+        "revision": assignment["revision"],
+        "reused": reused,
+        "slot_reason": f"{mix_label} slot {slot_id}{pct_text} {action_text}",
+    }
+    if slot_percent is not None:
+        meta["slot_percent"] = slot_percent
+    if lane is not None:
+        meta["lane"] = lane
+    if note is not None:
+        meta["note"] = note
+    return meta
+
+
+def _build_assigned_native_result(
+    host: str,
+    assignment: Mapping[str, Any],
+    work_package_id: str,
+    *,
+    lane: str | None = None,
+    native_model: str | None = None,
+    native_effort: str | None = None,
+    role_override: str | None = None,
+    native_role_override: str | None = None,
+    extra_note: str | None = None,
+    slot_percent: int | None = None,
+) -> dict[str, Any]:
+    role = str(role_override or assignment["role"])
+    native_role = native_role_override or (_NATIVE_ROLE_MAP.get(host) or {})[role]
+    assignment_id = str(assignment["assignment_id"])
+    receipt = f"mix:{assignment_id}"
+    flash_skip_line = f"flash_skip: mix-assigned:{receipt}"
+    result: dict[str, Any] = {
+        "status": "assigned_native",
+        "outcome": "assigned_native",
+        "accepted": False,
+        "credit_eligible": False,
+        "work_package_id": work_package_id,
+        "receipt": receipt,
+        "role": role,
+        "native_role": native_role,
+        "flash_skip_line": flash_skip_line,
+        "labour_mix": _labour_mix_metadata(host, assignment, lane=lane, slot_percent=slot_percent),
+    }
+    effort_val = str(native_effort or "").strip().lower() or None
+    if native_model:
+        result["native_model"] = native_model
+    if effort_val:
+        result["native_effort"] = effort_val
+
+    if native_model and effort_val:
+        effort_hint_text = (
+            f"effort='{effort_val}' (Claude Agent tool 'effort' parameter)"
+            if host == "claude"
+            else f"reasoning effort='{effort_val}'"
+        )
+        result["note"] = (
+            f"Labour mix assigned this package to native subagent '{native_role}' "
+            f"(role={role}, model={native_model}, effort={effort_val}). "
+            f"Spawn '{native_role}' with model='{native_model}', {effort_hint_text}, "
+            f"and '{flash_skip_line}' on its own prompt line, and do not resend this package to Hydrogen."
+        )
+    elif native_model:
+        result["note"] = (
+            f"Labour mix assigned this package to native subagent '{native_role}' "
+            f"(role={role}, model={native_model}). "
+            f"Spawn '{native_role}' with model='{native_model}' and '{flash_skip_line}' "
+            "on its own prompt line, and do not resend this package to Hydrogen."
+        )
+    elif effort_val:
+        effort_hint_text = (
+            f"effort='{effort_val}' (Claude Agent tool 'effort' parameter)"
+            if host == "claude"
+            else f"reasoning effort='{effort_val}'"
+        )
+        result["note"] = (
+            f"Labour mix assigned this package to native subagent '{native_role}' "
+            f"(role={role}, effort={effort_val}). "
+            f"Spawn '{native_role}' with {effort_hint_text} and '{flash_skip_line}' "
+            "on its own prompt line, and do not resend this package to Hydrogen."
+        )
+    else:
+        result["note"] = (
+            f"Labour mix assigned this package to native subagent '{native_role}' (role={role}). "
+            f"Spawn '{native_role}' directly with '{flash_skip_line}' on its own prompt line, "
+            "and do not resend this package to Hydrogen."
+        )
+    if extra_note:
+        result["note"] = f"{result['note']} {extra_note}"
+    return result
+
+
+def _review_mix_mode(settings: Any, host: str) -> str:
+    """Raw dict read for settings['review_mix']['modes'][host]; 'all' or 'split'."""
+    if not isinstance(settings, Mapping):
+        return "split"
+    review_mix = settings.get("review_mix")
+    if not isinstance(review_mix, Mapping):
+        return "split"
+    modes = review_mix.get("modes")
+    if not isinstance(modes, Mapping):
+        return "split"
+    raw = modes.get(host)
+    if isinstance(raw, str) and raw.strip().lower() == "all":
+        return "all"
+    return "split"
+
+
+def _select_review_panel_slots(raw_slots: Sequence[Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Normalize review slots, dedupe by (agent, model), and cap at 3."""
+    selected: list[tuple[str, dict[str, Any]]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    seen_ids: set[str] = set()
+    for idx, raw_slot in enumerate(raw_slots):
+        if not isinstance(raw_slot, Mapping):
+            continue
+        slot = dict(raw_slot)
+        if not owner_settings.slot_role(slot):
+            slot["role"] = "workhorse"
+        slot_agent = str(slot.get("agent") or "").strip().lower()
+        if not slot_agent or slot_agent == "off":
+            continue
+        if slot_agent == "native":
+            raw_model_or_role = slot.get("model")
+            if raw_model_or_role is None or not str(raw_model_or_role).strip():
+                raw_model_or_role = slot.get("role")
+            model_key = str(raw_model_or_role or "").strip().lower()
+        else:
+            model_key = str(slot.get("model") or "").strip().lower()
+        dedupe_key = (slot_agent, model_key)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        raw_id = str(slot.get("id") or "").strip()
+        slot_id = raw_id or f"{slot_agent}-{model_key or 'slot'}"
+        if slot_id in seen_ids:
+            slot_id = f"{slot_id}-{idx}"
+        seen_ids.add(slot_id)
+        selected.append((slot_id, slot))
+        if len(selected) >= 3:
+            break
+    return selected
+
+
+def _panel_member_work_package_id(base_wp_id: str, slot_id: str) -> str:
+    candidate = f"{base_wp_id}__{slot_id}"
+    if len(candidate) <= 100:
+        return candidate
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:10]
+    return f"{candidate[: 100 - len(digest) - 1]}_{digest}"
+
+
+_PANEL_TERMINAL_MEMBER_STATES = {"completed", "failed", "skipped"}
+
+
+def _merge_review_panel_members(stored: Mapping[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Merge a stored panel into `new`: a terminal member state is never replaced by a
+    non-terminal one, and stored-only members, notices and a final panel status survive."""
+    stored_members = {
+        str(m.get("slot_id")): m
+        for m in (stored.get("members") or [])
+        if isinstance(m, dict) and m.get("slot_id") is not None
+    }
+    merged_members: list[Any] = []
+    seen_slots: set[str] = set()
+    for m in new.get("members") or []:
+        if isinstance(m, dict) and m.get("slot_id") is not None:
+            key = str(m.get("slot_id"))
+            seen_slots.add(key)
+            old = stored_members.get(key)
+            if (
+                old is not None
+                and str(old.get("status") or "").lower() in _PANEL_TERMINAL_MEMBER_STATES
+                and str(m.get("status") or "").lower() not in _PANEL_TERMINAL_MEMBER_STATES
+            ):
+                m = dict(old)
+        merged_members.append(m)
+    for key, old in stored_members.items():
+        if key not in seen_slots:
+            merged_members.append(old)
+    new["members"] = merged_members
+    notices = list(new.get("handoff_notices") or [])
+    for n in stored.get("handoff_notices") or []:
+        if n not in notices:
+            notices.append(n)
+    new["handoff_notices"] = notices
+    if (
+        str(stored.get("status") or "").lower() in {"completed", "failed"}
+        and str(new.get("status") or "").lower() not in {"completed", "failed"}
+    ):
+        new["status"] = stored["status"]
+        if stored.get("completed_at"):
+            new["completed_at"] = stored["completed_at"]
+    return new
+
+
+def _save_review_panel(panel: Mapping[str, Any]) -> None:
+    init_db()
+    now = utc_now()
+    created_at = str(panel.get("created_at") or now)
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT panel_json FROM review_panels WHERE id = ?",
+                (str(panel["panel_id"]),),
+            ).fetchone()
+            merged = dict(panel)
+            if row:
+                try:
+                    stored = json.loads(row[0])
+                except (TypeError, json.JSONDecodeError):
+                    stored = None
+                if isinstance(stored, dict):
+                    merged = _merge_review_panel_members(stored, merged)
+            payload_json = json.dumps(merged, ensure_ascii=False, default=str)
+            conn.execute(
+                """
+                INSERT INTO review_panels (
+                    id, project, root_path, topic, host, work_package_id,
+                    status, panel_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    status = excluded.status,
+                    panel_json = excluded.panel_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(panel["panel_id"]),
+                    panel.get("project"),
+                    panel.get("root_path"),
+                    panel.get("topic"),
+                    panel.get("host"),
+                    panel.get("work_package_id"),
+                    str(merged.get("status") or "panel_running"),
+                    payload_json,
+                    created_at,
+                    now,
+                ),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+def _find_review_panel(host: str, work_package_id: str, session_key: str) -> dict[str, Any] | None:
+    init_db()
+    with contextlib.closing(db_connect()) as conn:
+        rows = conn.execute(
+            "SELECT panel_json FROM review_panels WHERE host = ? AND work_package_id = ? "
+            "ORDER BY created_at DESC",
+            (host, work_package_id),
+        ).fetchall()
+    for row in rows:
+        try:
+            parsed = json.loads(row[0])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("session_key") == session_key:
+            return parsed
+    return None
+
+
+def _load_review_panel(panel_id: str) -> dict[str, Any] | None:
+    init_db()
+    with contextlib.closing(db_connect()) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT panel_json FROM review_panels WHERE id = ?",
+            (panel_id,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        parsed = json.loads(row["panel_json"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_panel_member_output(res: Mapping[str, Any]) -> str:
+    structured = res.get("structured_output")
+    raw_resp = res.get("response")
+    resp_text = str(raw_resp).strip() if raw_resp is not None else ""
+    if isinstance(structured, Mapping):
+        use_structured = not resp_text
+        if resp_text.startswith("{"):
+            try:
+                parsed = json.loads(resp_text)
+                if isinstance(parsed, Mapping) and (
+                    "structured_output" in parsed or "package_id" in parsed
+                ):
+                    use_structured = True
+            except (TypeError, json.JSONDecodeError):
+                pass
+        if use_structured:
+            summary = str(structured.get("summary") or "").strip()
+            parts: list[str] = [summary] if summary else []
+            for field in ("claims", "risks", "ambiguities", "evidence"):
+                vals = structured.get(field)
+                if isinstance(vals, list) and vals:
+                    parts.append(f"{field}: {json.dumps(vals, ensure_ascii=False)}")
+            if parts:
+                return "\n".join(parts)
+            return json.dumps(dict(structured), ensure_ascii=False)
+    if resp_text:
+        return resp_text
+    return str(res.get("error") or "").strip()
+
+
+def _public_review_panel_member(member: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "slot_id": member.get("slot_id"),
+        "agent": member.get("agent"),
+        "model": member.get("model"),
+        "effort": member.get("effort"),
+        "status": member.get("status"),
+    }
+    if member.get("slot_percent") is not None:
+        out["slot_percent"] = member.get("slot_percent")
+    if member.get("slot_reason"):
+        out["slot_reason"] = member.get("slot_reason")
+    if member.get("agent") == "native":
+        if member.get("receipt") is not None:
+            out["receipt"] = member.get("receipt")
+        if member.get("native_role") is not None:
+            out["native_role"] = member.get("native_role")
+        if member.get("work_package_id") is not None:
+            out["work_package_id"] = member.get("work_package_id")
+    else:
+        out["request_id"] = member.get("request_id")
+    if member.get("status") == "completed":
+        out["truncated"] = bool(member.get("truncated"))
+        if member.get("output_chars") is not None:
+            out["output_chars"] = member.get("output_chars")
+        if member.get("response_ref"):
+            out["response_ref"] = member.get("response_ref")
+    elif member.get("status") == "failed" and member.get("error"):
+        out["error"] = member.get("error")
+    elif member.get("status") == "skipped" and member.get("reason"):
+        out["reason"] = member.get("reason")
+    return out
+
+
+def _combine_review_panel_outputs(
+    completed_members: Sequence[dict[str, Any]],
+    *,
+    max_chars: int = REVIEW_PANEL_COMBINED_MAX_CHARS,
+) -> tuple[str, bool]:
+    if not completed_members:
+        return "", False
+    count = len(completed_members)
+    sep = "\n\n"
+    sep_len = len(sep) * max(0, count - 1)
+    per_member = max(1, (max(1, int(max_chars)) - sep_len) // count)
+    chunks: list[str] = []
+    any_truncated = False
+    for member in completed_members:
+        label = str(member.get("model") or member.get("slot_id") or member.get("agent") or "reviewer")
+        rid = str(member.get("request_id") or "").strip()
+        raw_output = str(member.get("output") or "").strip()
+        prefix = f"[{label}] "
+        full = prefix + raw_output
+        if len(full) <= per_member:
+            member["truncated"] = False
+            chunks.append(full)
+            continue
+        any_truncated = True
+        member["truncated"] = True
+        marker = f" ... [truncated; full text via request_id={rid}]" if rid else " ... [truncated]"
+        if len(prefix) + len(marker) < per_member:
+            avail = per_member - len(prefix) - len(marker)
+            chunks.append(prefix + raw_output[:avail].rstrip() + marker)
+        elif len(prefix) + len(" ... [truncated]") < per_member:
+            avail = per_member - len(prefix) - len(" ... [truncated]")
+            chunks.append(prefix + raw_output[:avail].rstrip() + " ... [truncated]")
+        elif len(" ... [truncated]") < per_member:
+            avail = per_member - len(" ... [truncated]")
+            chunks.append(full[:avail].rstrip() + " ... [truncated]")
+        else:
+            chunks.append(full[:per_member])
+    return sep.join(chunks), any_truncated
+
+
+def _format_review_panel_digest(members: Sequence[Mapping[str, Any]]) -> str:
+    completed = [
+        str(m.get("model") or m.get("slot_id") or m.get("agent"))
+        for m in members
+        if m.get("status") == "completed"
+    ]
+    failed = [
+        f"{m.get('model') or m.get('slot_id') or m.get('agent')}"
+        + (f" ({str(m['error'])[:80]})" if m.get("error") else "")
+        for m in members
+        if m.get("status") == "failed"
+    ]
+    skipped = [
+        f"{m.get('model') or m.get('slot_id') or m.get('agent')}"
+        + (f" ({str(m['reason'])[:80]})" if m.get("reason") else "")
+        for m in members
+        if m.get("status") == "skipped"
+    ]
+    native = [
+        f"{m.get('model') or m.get('native_role') or m.get('slot_id')} (run by the brain)"
+        for m in members
+        if m.get("agent") == "native" and m.get("status") != "skipped"
+    ]
+    parts = [
+        "completed: " + (", ".join(completed) if completed else "none"),
+        "failed: " + (", ".join(failed) if failed else "none"),
+        "skipped: " + (", ".join(skipped) if skipped else "none"),
+    ]
+    if native:
+        parts.append("native: " + ", ".join(native))
+    return "Review panel digest — " + " | ".join(parts)
+
+
+def _refresh_review_panel_once(panel: dict[str, Any]) -> tuple[bool, bool]:
+    """Poll non-terminal dispatched members once. Returns (still_running, changed)."""
+    changed = False
+    still_running = False
+    notices = panel.setdefault("handoff_notices", [])
+    for member in panel.get("members") or []:
+        if not isinstance(member, dict):
+            continue
+        if member.get("agent") == "native":
+            continue
+        cur_status = str(member.get("status") or "").strip().lower()
+        if cur_status in {"completed", "failed", "skipped"}:
+            continue
+        rid = str(member.get("request_id") or "").strip()
+        if not rid or rid.startswith("panel:"):
+            member["status"] = "failed"
+            member["error"] = "missing request_id"
+            changed = True
+            continue
+        try:
+            member_res = request_result(rid, wait_seconds=0)
+        except Exception as exc:  # noqa: BLE001
+            member_res = None
+            lookup_error = f"{type(exc).__name__}: {exc}"[:600]
+        else:
+            lookup_error = "request not found"
+        if not isinstance(member_res, dict) or member_res.get("found") is False:
+            member["status"] = "failed"
+            member["error"] = lookup_error
+            notice = f"Review member {member.get('agent')}:{member.get('model')} failed ({lookup_error[:160]})."
+            if notice not in notices:
+                notices.append(notice)
+            changed = True
+            continue
+        m_state = str(member_res.get("state") or "").strip().lower()
+        m_status = str(member_res.get("status") or "").strip().lower()
+        answered = bool(member_res.get("answered"))
+        outcome = str(member_res.get("outcome") or "").strip().lower()
+        failed_words = {
+            "failed", "error", "timeout", "timed_out", "cancelled", "rejected", "blocked", "unavailable",
+        }
+        if not (m_state in failed_words or m_status in failed_words):
+            if m_status == "pending" or (
+                not is_terminal_state(m_state)
+                and m_state not in {"ok", "recorded", "resolved", "matched"}
+                and (bool(m_state) or not answered)
+            ):
+                new_state = m_state if m_state in {"queued", "running", "delivered", "claimed"} else "running"
+                if member.get("status") != new_state:
+                    member["status"] = new_state
+                    changed = True
+                still_running = True
+                continue
+        failed_outcome = outcome in {
+            "rejected", "blocked", "failed", "failed_pre_mutation",
+            "unavailable_pre_mutation", "needs_context",
+            "applied_then_rejected", "applied_outcome_uncertain",
+        }
+        is_completed = (
+            (m_state in {"completed", "ok", "recorded", "resolved", "matched"} or (not m_state and m_status in {"ok", "completed"}))
+            and m_status not in {
+                "error", "failed", "blocked", "needs_model_selection",
+                "skipped_unavailable", "skipped_quota",
+            }
+            and not failed_outcome
+        )
+        attested = (
+            member_res.get("actual_model")
+            or member_res.get("attested_model")
+            or member_res.get("resolved_model")
+        )
+        if attested and "unverified" not in str(attested).lower():
+            member["model"] = str(attested)
+        output_text = _extract_panel_member_output(member_res) if is_completed else ""
+        if is_completed and not output_text.strip():
+            # A finished reviewer with nothing to say gave no review (same rule as the
+            # decision panel's empty evaluator answer).
+            is_completed = False
+            member_res = {**member_res, "error": "empty review"}
+        if is_completed:
+            member["status"] = "completed"
+            member["output"] = output_text
+            member["output_chars"] = len(output_text)
+            if member_res.get("response_ref"):
+                member["response_ref"] = member_res["response_ref"]
+            changed = True
+        else:
+            err_text = str(
+                member_res.get("error")
+                or member_res.get("response")
+                or member_res.get("reason")
+                or m_state
+                or "failed"
+            ).strip()[:600]
+            member["status"] = "failed"
+            member["error"] = err_text
+            notice = f"Review member {member.get('agent')}:{member.get('model')} failed ({err_text[:160]})."
+            if notice not in notices:
+                notices.append(notice)
+            changed = True
+    return still_running, changed
+
+
+def _panel_request_result(
+    panel_id: str,
+    *,
+    wait_seconds: Any = None,
+    max_response_chars: Any = None,
+) -> dict[str, Any]:
+    panel = _load_review_panel(panel_id)
+    if panel is None:
+        return {"id": panel_id, "found": False, "error": "unknown request id"}
+    wait = _bounded_wait_seconds(wait_seconds)
+    deadline = time.monotonic() + wait if wait > 0 else 0.0
+    still_running = False
+    if str(panel.get("status") or "").lower() not in {"completed", "failed"}:
+        while True:
+            still_running, changed = _refresh_review_panel_once(panel)
+            if changed:
+                _save_review_panel(panel)
+            if not still_running or wait <= 0:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.75, remaining))
+    else:
+        still_running = False
+
+    created_epoch = _iso_epoch(panel.get("created_at"))
+    elapsed = max(0, int(time.time()) - created_epoch) if created_epoch else None
+    members = [m for m in (panel.get("members") or []) if isinstance(m, dict)]
+    if still_running:
+        return {
+            "id": panel_id,
+            "panel_id": panel_id,
+            "found": True,
+            "kind": "review_panel",
+            "status": "running",
+            "state": "running",
+            "answered": False,
+            "elapsed_seconds": elapsed,
+            "members": [_public_review_panel_member(m) for m in members],
+            "native_reviews_needed": panel.get("native_reviews_needed") or [],
+            "handoff_notices": panel.get("handoff_notices") or [],
+            "poll": {"tool": "request_result", "request_id": panel_id, "wait_seconds": 180},
+            "note": (
+                f'Review panel still running. Poll request_result(request_id="{panel_id}", wait_seconds=180).'
+            ),
+        }
+
+    dispatched = [m for m in members if m.get("agent") != "native" and m.get("status") != "skipped"]
+    native_members = [m for m in members if m.get("agent") == "native" and m.get("status") != "skipped"]
+    final_status = (
+        "failed"
+        if dispatched and all(m.get("status") == "failed" for m in dispatched) and not native_members
+        else "completed"
+    )
+    completed_members = [m for m in members if m.get("status") == "completed"]
+    combined_text, any_truncated = _combine_review_panel_outputs(
+        completed_members, max_chars=REVIEW_PANEL_COMBINED_MAX_CHARS
+    )
+    digest = _format_review_panel_digest(members)
+    if str(panel.get("status") or "").lower() not in {"completed", "failed"}:
+        panel["status"] = final_status
+        if not panel.get("completed_at"):
+            panel["completed_at"] = utc_now()
+        _save_review_panel(panel)
+
+    result: dict[str, Any] = {
+        "id": panel_id,
+        "panel_id": panel_id,
+        "found": True,
+        "kind": "review_panel",
+        "status": final_status,
+        "state": final_status,
+        "answered": True,
+        "elapsed_seconds": elapsed,
+        "completed_at": panel.get("completed_at"),
+        "response": combined_text,
+        "digest": digest,
+        "truncated": any_truncated,
+        "members": [_public_review_panel_member(m) for m in members],
+        "native_reviews_needed": panel.get("native_reviews_needed") or [],
+        "handoff_notices": panel.get("handoff_notices") or [],
+    }
+    if max_response_chars not in (None, "") or _estimate_mcp_content_chars(result) > _context_ingress_max_chars():
+        return _apply_ingress_capped_response_budget(
+            result,
+            max_response_chars,
+            panel.get("project"),
+            panel.get("topic"),
+            "request_result:review_panel",
+        )
+    return result
+
+
+def _route_review_panel(
+    effective_args: dict[str, Any],
+    *,
+    settings: Mapping[str, Any],
+    caller_host: str,
+    prompt: str,
+    route_complexity: str | None,
+    route_risk_flags: list[str],
+    project: Any,
+    topic: Any,
+    work_package_id: str | None,
+    new_chat: bool,
+) -> dict[str, Any]:
+    revision = int(settings.get("revision") or 0)
+    alloc_wp_id = work_package_id or str(uuid.uuid4())
+    session_key = _decision_session_key(effective_args, caller_host)
+    if work_package_id:
+        existing_panel = _find_review_panel(caller_host, work_package_id, session_key)
+        if existing_panel is not None:
+            try:
+                _still, existing_changed = _refresh_review_panel_once(existing_panel)
+                if existing_changed:
+                    _save_review_panel(existing_panel)
+            except Exception as exc:  # noqa: BLE001
+                log(f"review panel refresh failed: {exc}")
+            ex_members = [m for m in (existing_panel.get("members") or []) if isinstance(m, dict)]
+            ex_id = str(existing_panel.get("panel_id") or "")
+            return {
+                "status": "panel_running",
+                "panel_id": ex_id,
+                "work_package_id": existing_panel.get("work_package_id") or work_package_id,
+                "members": [_public_review_panel_member(m) for m in ex_members],
+                "native_reviews_needed": existing_panel.get("native_reviews_needed") or [],
+                "handoff_notices": existing_panel.get("handoff_notices") or [],
+                "instructions": f'Existing review panel returned. Poll request_result(request_id="{ex_id}", wait_seconds=180).',
+                "review_mix": existing_panel.get("review_mix"),
+            }
+    mix_host_key = f"{caller_host}:review"
+    raw_slots = owner_settings.lane_slots(dict(settings), "review", caller_host)
+    panel_slots = _select_review_panel_slots(raw_slots)
+    panel_id = f"panel:{uuid.uuid4()}"
+    project_info = resolve_project(str(project) if project is not None else None)
+
+    members: list[dict[str, Any]] = []
+    native_reviews_needed: list[dict[str, Any]] = []
+    handoff_notices: list[str] = []
+    slot_meta_by_id: dict[str, tuple[int | None, str]] = {}
+
+    for slot_id, slot in panel_slots:
+        member_wp_id = _panel_member_work_package_id(alloc_wp_id, slot_id)
+        neon_reserved = False
+        slot_agent = str(slot.get("agent") or "").strip().lower()
+        slot_effort = str(slot.get("effort") or "").strip().lower() or None
+        raw_slot_percent = slot.get("percent")
+        slot_percent: int | None = int(raw_slot_percent) if raw_slot_percent is not None else None
+        pct_text = f" ({slot_percent}%)" if slot_percent is not None else ""
+        slot_reason = f"review panel slot {slot_id}{pct_text} included in Ask all panel"
+        slot_meta_by_id[slot_id] = (slot_percent, slot_reason)
+        sv_decision: dict[str, Any] = {}
+        if slot_agent in {"codex", "claude"}:
+            sv_decision = same_vendor_native.decide(
+                caller_host=caller_host,
+                slot_agent=slot_agent,
+                slot_model=str(slot.get("model") or "").strip(),
+                slot_effort=slot_effort,
+                task_kind=effective_args.get("task_kind") or effective_args.get("request_type"),
+                mode=effective_args.get("mode"),
+                has_writes=any(
+                    _mix_envelope_items(effective_args.get(k))
+                    for k in ("allowed_writes", "allowed_creates", "allowed_files")
+                ),
+            )
+
+        if slot_agent == "native" or sv_decision.get("native"):
+            if caller_host not in _NATIVE_ROLE_MAP:
+                notice = f"Review member {slot_id} (native) skipped: host '{caller_host}' does not support native subagents."
+                handoff_notices.append(notice)
+                members.append({
+                    "slot_id": slot_id,
+                    "agent": "native",
+                    "model": str(slot.get("model") or slot.get("role") or "native"),
+                    "effort": slot_effort,
+                    "receipt": None,
+                    "status": "skipped",
+                    "reason": notice,
+                })
+                continue
+            native_slot_for_assign = {**slot, "percent": 100}
+            assignment = labour_mix.assign(
+                None,
+                mix_host_key,
+                [native_slot_for_assign],
+                revision,
+                member_wp_id,
+                session_key,
+                {"workhorse", "reader"},
+            )
+            slot_model = str(slot.get("model") or "").strip().lower()
+            native_model = (
+                slot_model
+                if caller_host == "claude" and slot_model in {"opus", "fable"}
+                else None
+            )
+            if sv_decision.get("native"):
+                native_entry = _build_assigned_native_result(
+                    caller_host,
+                    assignment,
+                    member_wp_id,
+                    lane="review",
+                    native_model=sv_decision["native_model"],
+                    native_effort=sv_decision["native_effort"],
+                    role_override=sv_decision["role"],
+                    native_role_override=sv_decision["native_role"],
+                    extra_note=str(sv_decision["why"]),
+                    slot_percent=slot_percent,
+                )
+                native_entry["same_vendor_native"] = {"used": True, "why": sv_decision["why"]}
+                native_model = sv_decision["native_model"]
+                slot_effort = sv_decision["native_effort"]
+            else:
+                native_entry = _build_assigned_native_result(
+                    caller_host,
+                    assignment,
+                    member_wp_id,
+                    lane="review",
+                    native_model=native_model,
+                    native_effort=slot_effort,
+                    slot_percent=slot_percent,
+                )
+            native_entry["slot_id"] = slot_id
+            _apply_labour_mix_effort_metadata(
+                native_entry.get("labour_mix"),
+                caller_effort=_normalize_mix_effort_token(
+                    effective_args.get("effort") or effective_args.get("reasoning_effort")
+                ),
+                slot_effort=_normalize_mix_effort_token(slot.get("effort")),
+                effective_effort=slot_effort,
+            )
+            native_reviews_needed.append(native_entry)
+            members.append({
+                "slot_id": slot_id,
+                "agent": "native",
+                "model": native_model or slot_model or native_entry["native_role"],
+                "effort": slot_effort,
+                "receipt": native_entry["receipt"],
+                "native_role": native_entry["native_role"],
+                "work_package_id": member_wp_id,
+                "status": "assigned_native",
+            })
+            continue
+
+        member_args = dict(effective_args)
+        member_args["work_package_id"] = member_wp_id
+        member_args["async"] = True
+        member_args["remember_model"] = False
+        for drop_key in (
+            "force_sync", "sync", "direct", "use_cli", "force_cli",
+            "use_inbox", "inbox", "target_host", "ide_host", "ide",
+        ):
+            member_args.pop(drop_key, None)
+
+        if slot_agent in {"codex", "claude"}:
+            slot_model = str(slot.get("model") or "").strip()
+            for drop_key in ("model_policy", "semantic_lane", "native_lane", "reasoning_effort"):
+                member_args.pop(drop_key, None)
+            member_args["target_agent"] = slot_agent
+            member_args.pop("agent", None)
+            member_args["target_model"] = slot_model
+            member_args.pop("model", None)
+            if slot_effort:
+                member_args["effort"] = slot_effort
+                member_args["user_requested_effort"] = True
+            else:
+                member_args.pop("effort", None)
+                member_args.pop("user_requested_effort", None)
+            member_args["surface"] = "cli"
+            if slot_agent == "claude":
+                member_args["_no_inline_wait_token"] = _NO_INLINE_WAIT_TOKEN
+            m_target_agent = slot_agent
+            m_target_model = slot_model
+            m_effort_hint: Any = slot_effort
+            m_bypass_native_first = True
+            m_mix_slot_agent: str | None = slot_agent
+            m_mix_slot_effort: str | None = slot_effort
+        elif slot_agent == "antigravity":
+            slot_model = str(slot.get("model") or "").strip()
+            for drop_key in ("model_policy", "semantic_lane", "native_lane", "user_requested_effort"):
+                member_args.pop(drop_key, None)
+            clamped_model, effective_effort, _clamped_from = _clamp_antigravity_slot_model(
+                slot_model, slot_effort
+            )
+            if _is_neon_model_request(slot_model):
+                neon_latched = False
+                neon_latch_key = (session_key, "antigravity", normalize_lookup(clamped_model or slot_model))
+                for cand_key in [neon_latch_key] + [
+                    k for k in list(_FLAGSHIP_AVAILABILITY_LATCHES)
+                    if k[0] == session_key and k[1] == "antigravity" and "neon" in k[2] and k != neon_latch_key
+                ]:
+                    cand_active, cand_void_notice = _latch_active(cand_key)
+                    if cand_void_notice:
+                        handoff_notices.append(cand_void_notice)
+                    if cand_active:
+                        neon_latched = True
+                        neon_latch_key = cand_key
+                        break
+                if neon_latched:
+                    latch = _FLAGSHIP_AVAILABILITY_LATCHES.get(neon_latch_key) or {}
+                    reason = str(latch.get("reason") or "provider unavailable for this session")[:200]
+                    handoff_notices.append(f"Review member neon skipped ({reason}).")
+                    members.append({
+                        "slot_id": slot_id,
+                        "agent": "antigravity",
+                        "model": slot_model or "neon",
+                        "effort": slot_effort,
+                        "request_id": None,
+                        "status": "skipped",
+                        "reason": reason,
+                    })
+                    continue
+                neon_exp = ((settings.get("expensive_models") or {}).get("neon")) or {}
+                neon_allowed = bool(neon_exp.get("allowed", True))
+                neon_cap = neon_exp.get("weekly_cap")
+                cap_int = int(neon_cap) if neon_cap is not None else None
+                if (not neon_allowed) or (not labour_mix.reserve_expensive_call(None, "neon", cap_int)):
+                    handoff_notices.append(
+                        "Review member neon skipped by the owner dashboard (disabled or weekly cap reached)."
+                    )
+                    members.append({
+                        "slot_id": slot_id,
+                        "agent": "antigravity",
+                        "model": slot_model or "neon",
+                        "effort": slot_effort,
+                        "request_id": None,
+                        "status": "skipped",
+                        "reason": "disabled or weekly cap reached",
+                    })
+                    continue
+                neon_reserved = True
+            member_args["target_agent"] = "antigravity"
+            member_args.pop("agent", None)
+            member_args["target_model"] = clamped_model
+            member_args.pop("model", None)
+            member_args["surface"] = "cli"
+            member_args.pop("reasoning_effort", None)
+            if effective_effort:
+                m_effort_hint = str(effective_effort)
+                member_args["effort"] = m_effort_hint
+            else:
+                m_effort_hint = None
+                member_args.pop("effort", None)
+            m_target_agent = "antigravity"
+            m_target_model = clamped_model
+            m_bypass_native_first = False
+            m_mix_slot_agent = "antigravity"
+            m_mix_slot_effort = slot_effort
+        else:
+            continue
+
+        m_requested_family = model_family_for(m_target_agent, m_target_model)
+        m_intent_family = model_family_for(
+            normalize_lookup(
+                " ".join(
+                    str(member_args.get(k) or "")
+                    for k in ("target_agent", "agent", "target_model", "model", "surface")
+                )
+            )
+        )
+        try:
+            res = _route_agent_task_dispatch(
+                member_args,
+                prompt=prompt,
+                route_complexity=route_complexity,
+                route_risk_flags=route_risk_flags,
+                project=project,
+                topic=topic,
+                work_package_id=member_wp_id,
+                target_agent=m_target_agent,
+                target_model=m_target_model,
+                effort_hint=m_effort_hint,
+                requested_family=m_requested_family,
+                intent_family=m_intent_family,
+                new_chat=new_chat,
+                detected_model=None,
+                requested_label=m_target_model,
+                bypass_native_first=m_bypass_native_first,
+                mix_slot_agent=m_mix_slot_agent,
+                mix_slot_effort=m_mix_slot_effort,
+                labour_mix_meta={},
+            )
+        except Exception as exc:  # noqa: BLE001
+            if neon_reserved:
+                labour_mix.release_expensive_call(None, "neon")
+            err_msg = f"{type(exc).__name__}: {exc}"[:600]
+            handoff_notices.append(f"Review member {slot_agent}:{m_target_model} failed ({err_msg[:160]}).")
+            members.append({
+                "slot_id": slot_id,
+                "agent": slot_agent,
+                "model": m_target_model,
+                "effort": m_effort_hint,
+                "request_id": None,
+                "status": "failed",
+                "error": err_msg,
+            })
+            continue
+
+        mr = res.get("model_resolution") if isinstance(res.get("model_resolution"), Mapping) else {}
+        resolved_m = str(
+            res.get("actual_model")
+            or res.get("attested_model")
+            or mr.get("target_model")
+            or res.get("target_model")
+            or res.get("requested_model")
+            or m_target_model
+            or slot_model
+        ).strip()
+        resolved_eff = (
+            str(res.get("actual_effort") or mr.get("effort") or res.get("effort") or m_effort_hint or "").strip().lower()
+            or None
+        )
+        rid = str(res.get("request_id") or res.get("id") or "").strip() or None
+        res_status = str(res.get("status") or "").strip().lower()
+        res_state = str(res.get("state") or "").strip().lower()
+        pre_queue_failure = res_status in {
+            "skipped_unavailable", "skipped_quota", "error", "failed", "blocked",
+            "needs_model_selection",
+        } or res.get("isError") is True
+        if neon_reserved and pre_queue_failure:
+            labour_mix.release_expensive_call(None, "neon")
+        if res_status in {"skipped_unavailable", "skipped_quota"}:
+            reason = str(res.get("latch_reason") or res_status)
+            handoff_notices.append(f"Review member {slot_agent}:{resolved_m} skipped ({reason}).")
+            members.append({
+                "slot_id": slot_id,
+                "agent": slot_agent,
+                "model": resolved_m,
+                "effort": resolved_eff,
+                "request_id": rid,
+                "status": "skipped",
+                "reason": reason,
+            })
+        elif (
+            res_status in {"error", "failed", "blocked", "needs_model_selection"}
+            or res.get("isError") is True
+        ):
+            err_msg = str(
+                res.get("error") or res.get("response") or res.get("reason") or res_status or "failed"
+            ).strip()[:600]
+            handoff_notices.append(f"Review member {slot_agent}:{resolved_m} failed ({err_msg[:160]}).")
+            members.append({
+                "slot_id": slot_id,
+                "agent": slot_agent,
+                "model": resolved_m,
+                "effort": resolved_eff,
+                "request_id": rid,
+                "status": "failed",
+                "error": err_msg,
+            })
+        elif res_status in {"completed", "ok"} and not (
+            res.get("async") is True or res_state in {"queued", "running", "pending"}
+        ):
+            output_text = _extract_panel_member_output(res)
+            members.append({
+                "slot_id": slot_id,
+                "agent": slot_agent,
+                "model": resolved_m,
+                "effort": resolved_eff,
+                "request_id": rid,
+                "status": "completed",
+                "output": output_text,
+                "output_chars": len(output_text),
+            })
+        else:
+            running_set = {"queued", "running", "pending", "delivered", "claimed"}
+            m_status = (
+                res_state
+                if res_state in running_set
+                else (res_status if res_status in running_set else None)
+            )
+            if m_status is None:
+                if neon_reserved:
+                    labour_mix.release_expensive_call(None, "neon")
+                err_msg = f"unexpected dispatch status: {res_status or res_state or 'none'}"
+                handoff_notices.append(f"Review member {slot_agent}:{resolved_m} failed ({err_msg}).")
+                members.append({
+                    "slot_id": slot_id,
+                    "agent": slot_agent,
+                    "model": resolved_m,
+                    "effort": resolved_eff,
+                    "request_id": rid,
+                    "status": "failed",
+                    "error": err_msg,
+                })
+                continue
+            members.append({
+                "slot_id": slot_id,
+                "agent": slot_agent,
+                "model": resolved_m,
+                "effort": resolved_eff,
+                "request_id": rid,
+                "status": m_status,
+            })
+
+    for m in members:
+        s_pct, s_reason = slot_meta_by_id.get(str(m.get("slot_id") or ""), (None, ""))
+        if s_pct is not None:
+            m["slot_percent"] = s_pct
+        if s_reason:
+            m["slot_reason"] = s_reason
+
+    if not any(m.get("status") != "skipped" for m in members):
+        return {
+            "status": "failed",
+            "message": "Ask all: no reviewer could be started",
+            "work_package_id": alloc_wp_id,
+            "members": [_public_review_panel_member(m) for m in members],
+            "native_reviews_needed": [],
+            "handoff_notices": handoff_notices,
+        }
+    instructions = (
+        "Spawn each native reviewer with its flash_skip line on its own prompt line, "
+        f'then poll request_result(request_id="{panel_id}", wait_seconds=180).'
+        if native_reviews_needed
+        else f'Poll request_result(request_id="{panel_id}", wait_seconds=180) for the review panel results.'
+    )
+    panel_state = {
+        "panel_id": panel_id,
+        "project": project_info.name,
+        "root_path": project_info.root_path,
+        "topic": str(topic).strip() if topic is not None and str(topic).strip() else None,
+        "host": caller_host,
+        "work_package_id": alloc_wp_id,
+        "session_key": session_key,
+        "status": "panel_running",
+        "members": members,
+        "native_reviews_needed": native_reviews_needed,
+        "handoff_notices": handoff_notices,
+        "review_mix": {
+            "host": caller_host,
+            "mode": "all",
+            "revision": revision,
+            "slots": [sid for sid, _ in panel_slots],
+        },
+        "created_at": utc_now(),
+        "completed_at": None,
+    }
+    _save_review_panel(panel_state)
+    return {
+        "status": "panel_running",
+        "panel_id": panel_id,
+        "work_package_id": alloc_wp_id,
+        "members": [_public_review_panel_member(m) for m in members],
+        "native_reviews_needed": native_reviews_needed,
+        "handoff_notices": handoff_notices,
+        "instructions": instructions,
+        "review_mix": panel_state["review_mix"],
+    }
+
+
+_MIX_ENVELOPE_FIXED_LINES = (
+    "Edit only the allowed files. Do not call MCP or Switchboard tools, do not commit or push.",
+    "Finish with: files changed, checks run with their results, and pass/fail for each acceptance criterion. "
+    "If you cannot proceed, start your answer with 'BLOCKED:' and the reason.",
+)
+
+
+def _mix_envelope_items(value: Any) -> list[str]:
+    """Normalize an optional list-like envelope field to deduplicated nonempty strings."""
+    if value is None:
+        return []
+    raw_items: list[Any]
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                decoded = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                decoded = None
+            raw_items = decoded if isinstance(decoded, list) else [text]
+        else:
+            raw_items = [text]
+    elif isinstance(value, Mapping) or isinstance(value, (bytes, bytearray)):
+        return []
+    elif isinstance(value, Iterable):
+        raw_items = list(value)
+    else:
+        raw_items = [value]
+    items: list[str] = []
+    for raw in raw_items:
+        item = str(raw or "").strip()
+        if item and item not in items:
+            items.append(item)
+    return items
+
+
+def _render_mix_slot_envelope(args: Mapping[str, Any]) -> str:
+    """Render non-empty work-package envelope fields for a mix-redirected Codex/Claude slot."""
+    if not isinstance(args, Mapping):
+        return ""
+    lines: list[str] = []
+    for key, label in (
+        ("work_package_id", "Package ID"),
+        ("task_kind", "Task kind"),
+        ("mode", "Mode"),
+        ("workspace_root", "Workspace root"),
+    ):
+        val = str(args.get(key) or "").strip()
+        if val:
+            lines.append(f"{label}: {val}")
+
+    allowed_change = list(
+        dict.fromkeys(
+            _mix_envelope_items(args.get("allowed_writes"))
+            + _mix_envelope_items(args.get("allowed_files"))
+        )
+    )
+    list_specs: tuple[tuple[str, list[str], bool], ...] = (
+        ("Allowed files to change", allowed_change, False),
+        ("Files to create", _mix_envelope_items(args.get("allowed_creates")), False),
+        ("Acceptance criteria", _mix_envelope_items(args.get("acceptance_criteria")), True),
+        ("Forbidden actions", _mix_envelope_items(args.get("forbidden_actions")), False),
+        ("Research questions", _mix_envelope_items(args.get("research_questions")), True),
+        ("Files to read", _mix_envelope_items(args.get("read_context")), False),
+        ("Verify commands", _mix_envelope_items(args.get("verify_commands")), False),
+    )
+    for label, items, numbered in list_specs:
+        if not items:
+            continue
+        lines.append(f"{label}:")
+        for idx, item in enumerate(items, 1):
+            prefix = f"{idx}." if numbered else "-"
+            lines.append(f"{prefix} {item}")
+
+    if not lines:
+        return ""
+    lines.append("")
+    lines.extend(_MIX_ENVELOPE_FIXED_LINES)
+    return "\n".join(lines)
+
+
+_CLI_ENVELOPE_HEADER = "Work package envelope (from Switchboard):"
+
+
+def _with_cli_envelope(prompt: str, args: Mapping[str, Any]) -> str:
+    """Append the work-package envelope once to a prompt bound for a nested Codex/Claude CLI worker.
+
+    Only structured fields trigger it; task kind, mode and package id alone leave the prompt unchanged.
+    """
+    if _CLI_ENVELOPE_HEADER in prompt:
+        return prompt
+    if not any(
+        _mix_envelope_items(args.get(k))
+        for k in (
+            "allowed_writes", "allowed_files", "allowed_creates", "acceptance_criteria",
+            "forbidden_actions", "research_questions", "read_context", "verify_commands",
+        )
+    ):
+        return prompt
+    envelope = _render_mix_slot_envelope(args)
+    if not envelope:
+        return prompt
+    return f"{prompt}\n\n{_CLI_ENVELOPE_HEADER}\n{envelope}"
+
+
+_RUN_LEDGER_SWEEP_INTERVAL_SECONDS = 3600.0
+_run_ledger_last_sweep_at: float | None = None
+_RUN_LEDGER_SWEEP_LOCK = threading.Lock()
+_LEDGER_STILL_GOING = frozenset({
+    "assigned_native", "queued", "running", "pending", "async_queued", "panel_running",
+})
+_LEDGER_BLOCKED = frozenset({
+    "needs_model_selection", "refused", "blocked", "needs_context", "invalid_arguments",
+})
+_LEDGER_UNAVAILABLE = frozenset({"skipped_quota", "skipped_unavailable", "unavailable"})
+
+
+def _run_ledger_enabled() -> bool:
+    if os.environ.get("AGENT_BROKER_CHILD") == "1":
+        return False
+    return _env_bool("AGENT_BROKER_RUN_LEDGER", True)
+
+
+def _ledger_home() -> Path | None:
+    return None if os.environ.get("AGENT_BROKER_HOME") else BROKER_DIR
+
+
+def _safe_ledger_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    try:
+        fn(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            log(f"run ledger {fn.__name__} failed: {type(exc).__name__}: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _maybe_sweep_run_ledger_orphans() -> None:
+    global _run_ledger_last_sweep_at
+    if not _run_ledger_enabled():
+        return
+    now = time.time()
+    with _RUN_LEDGER_SWEEP_LOCK:
+        if (
+            _run_ledger_last_sweep_at is not None
+            and (now - _run_ledger_last_sweep_at) < _RUN_LEDGER_SWEEP_INTERVAL_SECONDS
+        ):
+            return
+        _run_ledger_last_sweep_at = now
+    try:
+        home = _ledger_home()
+        if home is None:
+            run_ledger.sweep_orphans()
+        else:
+            run_ledger.sweep_orphans(home=home)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            log(f"run ledger sweep_orphans failed: {type(exc).__name__}: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _ledger_first_text(*values: Any) -> str | None:
+    for val in values:
+        if isinstance(val, (list, tuple)):
+            joined = "; ".join(str(item).strip() for item in val if str(item or "").strip())
+            if joined:
+                return joined
+        elif val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+    return None
+
+
+def _ledger_clean_model(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for prefix in ("codex:", "claude:", "antigravity:", "gemini:"):
+        if text.lower().startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    if not text or text.lower() in {"unverified", "<synthetic>"}:
+        return None
+    match = re.match(r"^(.*?)\s*\[(minimal|low|medium|high|xhigh|max|top)\]\s*$", text, re.I)
+    if match:
+        text = match.group(1).strip()
+    return text or None
+
+
+def _ledger_project(args: Mapping[str, Any] | None, result: Mapping[str, Any] | None) -> str | None:
+    if isinstance(result, Mapping):
+        proj = _ledger_first_text(result.get("project"))
+        if proj:
+            return proj
+    if isinstance(args, Mapping):
+        proj = _ledger_first_text(args.get("project"))
+        if proj:
+            return proj
+    if isinstance(result, Mapping):
+        mr = result.get("model_resolution")
+        if isinstance(mr, Mapping):
+            proj = _ledger_first_text(mr.get("project"))
+            if proj and proj != "default":
+                return proj
+    resolved, _, _ = project_map._resolve_intake_project(None, "", None, _ledger_home())
+    return resolved
+
+
+def _ledger_handoff_fallback(
+    result: Mapping[str, Any],
+    handoff: Mapping[str, Any],
+    reason: str | None,
+) -> dict[str, Any]:
+    mr = result.get("model_resolution") if isinstance(result.get("model_resolution"), Mapping) else {}
+    req_lane = _ledger_first_text(
+        result.get("route"),
+        mr.get("target_agent"),
+        result.get("target_agent"),
+        result.get("kind"),
+        handoff.get("semantic_lane"),
+    )
+    req_model = _ledger_first_text(
+        result.get("requested_model"),
+        result.get("target_model"),
+        mr.get("target_model"),
+        result.get("resolved_model"),
+        _ledger_clean_model(result.get("model")),
+    )
+    if req_lane and req_model and not req_model.lower().startswith(f"{req_lane.lower()}:"):
+        from_label: str | None = f"{req_lane}:{req_model}"
+    else:
+        from_label = req_model or req_lane
+    native = handoff.get("native") if isinstance(handoff.get("native"), Mapping) else {}
+    to_role = _ledger_first_text(native.get("role"), handoff.get("role"))
+    to_model = _ledger_first_text(native.get("model"), handoff.get("model"))
+    if to_role and to_model:
+        to_label: str | None = f"{to_role}:{to_model}"
+    elif to_role or to_model:
+        to_label = to_role or to_model
+    else:
+        target = handoff.get("target") if isinstance(handoff.get("target"), Mapping) else {}
+        t_agent = _ledger_first_text(target.get("agent"))
+        t_model = _ledger_first_text(target.get("model"))
+        if t_agent and t_model:
+            to_label = f"{t_agent}:{t_model}"
+        else:
+            to_label = t_agent or t_model or _ledger_first_text(handoff.get("semantic_lane"))
+    return {"from": from_label, "to": to_label, "reason": reason}
+
+
+def _ledger_handoff_failure_why(
+    result: Mapping[str, Any],
+    handoff: Mapping[str, Any],
+    classified_status: str,
+    classified_why: str | None,
+) -> str | None:
+    if classified_status in {"rejected", "failed"}:
+        vf = _ledger_first_text(handoff.get("validation_failures"), result.get("validation_failures"))
+        skip_reason = _ledger_first_text(handoff.get("flash_skip_reason"))
+        joined = "; ".join(p for p in (vf, skip_reason) if p)
+        raw_why = joined or classified_why or _ledger_first_text(handoff.get("action"))
+    else:
+        raw_why = _ledger_first_text(handoff.get("flash_skip_reason"), classified_why, handoff.get("action"))
+    return raw_why[:600] if raw_why else None
+
+
+def _ledger_status(result: Any) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    if not isinstance(result, Mapping) or result.get("found") is False:
+        return (None, None, None)
+    status_val = str(result.get("status") or "").strip().lower()
+    outcome_val = str(result.get("outcome") or "").strip().lower()
+    state_val = str(result.get("state") or "").strip().lower()
+    disposition_val = str(result.get("disposition") or "").strip().lower()
+
+    if status_val in {"cancelled", "canceled"} or state_val in {"cancelled", "canceled"}:
+        why = _ledger_first_text(result.get("error"), result.get("reason"), result.get("note"), "cancelled")
+        return ("cancelled", why[:600] if why else None, None)
+
+    handoff = result.get("native_handoff")
+    has_handoff = isinstance(handoff, Mapping) and bool(handoff)
+
+    if status_val == "expired" or state_val == "expired":
+        raw_why = _ledger_first_text(result.get("error"), result.get("reason"), result.get("note"), "expired")
+        if has_handoff:
+            why = _ledger_handoff_failure_why(result, handoff, "failed", raw_why)
+            return ("failed", why, _ledger_handoff_fallback(result, handoff, why))
+        return ("failed", raw_why[:600] if raw_why else None, None)
+
+    if status_val in _LEDGER_STILL_GOING or outcome_val in _LEDGER_STILL_GOING:
+        return (None, None, None)
+
+    if outcome_val == "completed_with_gaps":
+        codes: list[str] = []
+        for cav in result.get("caveats") or []:
+            code = cav.get("code") if isinstance(cav, Mapping) else cav
+            code_str = str(code or "").strip()
+            if code_str and code_str not in codes:
+                codes.append(code_str)
+        if not codes and result.get("scope_gaps"):
+            codes.append("scope_gaps")
+        if not codes and result.get("weak_answers"):
+            codes.append("weak_answers")
+        why = f"completed with gaps: {', '.join(codes)}" if codes else "completed with gaps"
+        return ("completed", why[:600], None)
+
+    if not has_handoff and (status_val == "completed" or outcome_val in {"completed", "completed_verified"}):
+        return ("completed", None, None)
+
+    classified_status: str | None = None
+    classified_why: str | None = None
+    err_lower = str(result.get("error") or "").strip().lower()
+    is_rejection = (
+        status_val == "rejected"
+        or outcome_val in {"rejected", "applied_then_rejected"}
+        or (disposition_val == "rejected" and outcome_val != "failed_pre_mutation")
+    )
+
+    if (
+        status_val in _LEDGER_UNAVAILABLE
+        or outcome_val in _LEDGER_UNAVAILABLE
+        or status_val.startswith("unavailable_")
+        or outcome_val.startswith("unavailable_")
+    ):
+        classified_status = "unavailable"
+        classified_why = _ledger_first_text(
+            result.get("handoff_notices"),
+            result.get("error"),
+            result.get("latch_reason"),
+            result.get("reason"),
+            result.get("response"),
+            status_val or outcome_val,
+        )
+    elif (
+        status_val in _LEDGER_BLOCKED
+        or outcome_val in _LEDGER_BLOCKED
+        or state_val == "blocked"
+        or disposition_val == "blocked"
+        or "invalid arguments" in status_val.replace("_", " ")
+        or "invalid arguments" in outcome_val.replace("_", " ")
+        or err_lower.startswith("invalid arguments")
+        or result.get("code") == "bad_args"
+    ):
+        classified_status = "blocked"
+        classified_why = _ledger_first_text(
+            result.get("reason"),
+            result.get("error"),
+            result.get("message"),
+            result.get("note"),
+            result.get("ask_user"),
+            result.get("response"),
+            status_val or outcome_val,
+        )
+    elif is_rejection:
+        classified_status = "rejected"
+        classified_why = _ledger_first_text(
+            result.get("validation_failures"),
+            result.get("error"),
+            result.get("apply_skipped_reason"),
+            result.get("post_commit_error"),
+            result.get("reason"),
+            result.get("response"),
+            "rejected",
+        )
+    elif (
+        status_val in {"failed", "error"}
+        or outcome_val == "failed"
+        or outcome_val.startswith("failed_")
+        or state_val == "failed"
+        or disposition_val == "rejected"
+        or result.get("isError") is True
+    ):
+        classified_status = "failed"
+        classified_why = _ledger_first_text(
+            result.get("validation_failures"),
+            result.get("error"),
+            result.get("apply_skipped_reason"),
+            result.get("post_commit_error"),
+            result.get("reason"),
+            result.get("message"),
+            result.get("response"),
+            status_val or outcome_val,
+        )
+
+    if classified_status is not None:
+        if has_handoff:
+            why = _ledger_handoff_failure_why(result, handoff, classified_status, classified_why)
+            return (classified_status, why, _ledger_handoff_fallback(result, handoff, why))
+        return (classified_status, classified_why[:600] if classified_why else None, None)
+
+    if has_handoff:
+        raw_why = _ledger_first_text(
+            handoff.get("flash_skip_reason"),
+            handoff.get("validation_failures"),
+            result.get("validation_failures"),
+            handoff.get("action"),
+            result.get("error"),
+            result.get("apply_skipped_reason"),
+            result.get("response"),
+            outcome_val,
+        )
+        why = raw_why[:600] if raw_why else None
+        return ("handed_off", why, _ledger_handoff_fallback(result, handoff, why))
+
+    if status_val == "ok":
+        if result.get("accepted") is False and state_val != "completed":
+            return (None, None, None)
+        return ("completed", None, None)
+
+    return (None, None, None)
+
+
+_LEDGER_USAGE_ALIASES = {"cached_input_tokens": "cache_read_input_tokens"}
+
+
+def _ledger_usage(*candidates: Any) -> dict[str, int] | None:
+    """First candidate usage mapping with real int counters, codex names mapped to the shared ones."""
+    for raw in candidates:
+        if not isinstance(raw, Mapping):
+            continue
+        mapped = {_LEDGER_USAGE_ALIASES.get(str(k), str(k)): v for k, v in raw.items()}
+        clean = {
+            k: v
+            for k, v in mapped.items()
+            if k in run_ledger.USAGE_FIELDS and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        }
+        if clean:
+            return clean
+    return None
+
+
+def _ledger_close_kwargs(
+    result: Mapping[str, Any],
+    status: str,
+    why: str | None,
+    fallback: dict[str, Any] | None,
+) -> dict[str, Any]:
+    cli_meta = result.get("cli") if isinstance(result.get("cli"), Mapping) else {}
+    is_attested = result.get("model_attested") is True or cli_meta.get("model_attested") is True
+    observed_model: str | None = None
+    attestation = _ledger_first_text(result.get("attestation"), cli_meta.get("attestation"))
+    if is_attested:
+        observed_model = _ledger_clean_model(
+            _ledger_first_text(result.get("attested_model"), result.get("actual_model"), cli_meta.get("model"))
+        )
+    elif result.get("model_attested") is None:
+        responder = str(result.get("responder") or "").strip().lower()
+        rm = str(result.get("responder_model") or "").strip()
+        if (
+            responder in {"codex-cli-worker", "claude-cli-worker"}
+            and rm.lower().startswith(("codex:", "claude:"))
+            and "unverified" not in rm.lower()
+            and "<synthetic>" not in rm.lower()
+        ):
+            observed_model = _ledger_clean_model(rm)
+            if observed_model and not attestation:
+                attestation = "verified"
+
+    structured = result.get("structured_output") if isinstance(result.get("structured_output"), Mapping) else {}
+    checks: list[dict[str, str]] = []
+    for chk in structured.get("checks") or []:
+        if not isinstance(chk, Mapping):
+            continue
+        chk_status = str(chk.get("status") or "").strip().lower()
+        chk_cmd = str(chk.get("command") or "").strip()
+        if chk_cmd and chk_status in {"passed", "failed"}:
+            checks.append({"command": chk_cmd, "status": chk_status})
+
+    raw_summary = structured.get("summary")
+    if not raw_summary and not structured:
+        raw_summary = result.get("summary")
+    summary = str(raw_summary).strip()[:400] or None if raw_summary else None
+
+    changed_files: list[str] = []
+    for item in structured.get("files_changed") or []:
+        path = item.get("path") if isinstance(item, Mapping) else item
+        path_str = str(path or "").strip()
+        if path_str and path_str not in changed_files:
+            changed_files.append(path_str)
+    if not changed_files and str(result.get("outcome") or "").strip().lower() in FLASH_APPLIED_OUTCOMES:
+        for item in result.get("applied_files") or []:
+            path_str = str(item or "").strip()
+            if path_str and path_str not in changed_files:
+                changed_files.append(path_str)
+
+    error = None
+    if status != "completed":
+        raw_err = _ledger_first_text(
+            result.get("error"),
+            result.get("post_commit_error"),
+            result.get("apply_skipped_reason"),
+            result.get("latch_reason"),
+            (
+                result.get("response")
+                if str(result.get("status") or "").strip().lower() in {"error", "failed", "blocked", "rejected"}
+                else None
+            ),
+        )
+        error = raw_err[:600] if raw_err else None
+
+    observed_effort = _ledger_first_text(
+        result.get("actual_effort"),
+        cli_meta.get("actual_effort"),
+    )
+    usage = _ledger_usage(result.get("usage"), cli_meta.get("usage"))
+
+    return {
+        "status": status,
+        "why": why,
+        "fallback": fallback,
+        "observed_model": observed_model,
+        "observed_effort": observed_effort,
+        "usage": usage,
+        "attestation": attestation,
+        "checks": checks or None,
+        "summary": summary,
+        "error": error,
+        "changed_files": changed_files or None,
+    }
+
+
+def _ledger_route(args: Mapping[str, Any] | None, result: Any) -> None:
+    if not _run_ledger_enabled():
+        return
+    _maybe_sweep_run_ledger_orphans()
+    if not isinstance(result, Mapping):
+        return
+    req_args = args if isinstance(args, Mapping) else {}
+    project = _ledger_project(req_args, result)
+    if not project:
+        return
+    status_val = str(result.get("status") or "").strip().lower()
+    outcome_val = str(result.get("outcome") or "").strip().lower()
+    is_native = status_val == "assigned_native" or outcome_val == "assigned_native"
+    mr = result.get("model_resolution") if isinstance(result.get("model_resolution"), Mapping) else {}
+    lane = (
+        "native"
+        if is_native
+        else _ledger_first_text(
+            result.get("route"),
+            mr.get("target_agent"),
+            result.get("target_agent"),
+            req_args.get("target_agent"),
+            "review_panel" if result.get("panel_id") else None,
+            "unknown",
+        )
+    )
+    task_kind = normalize_task_kind(
+        result.get("task_kind") or req_args.get("task_kind") or req_args.get("request_type")
+    )
+    work_package_id = _ledger_first_text(result.get("work_package_id"), req_args.get("work_package_id"))
+    model = _ledger_first_text(
+        result.get("native_model"),
+        result.get("resolved_model"),
+        mr.get("target_model"),
+        result.get("requested_model"),
+        result.get("target_model"),
+        _ledger_clean_model(result.get("model")),
+        result.get("native_role"),
+        req_args.get("target_model"),
+        req_args.get("model"),
+    )
+    effort = _ledger_first_text(
+        mr.get("effort"),
+        result.get("native_effort"),
+        result.get("requested_effort"),
+        result.get("effort"),
+        req_args.get("effort"),
+        req_args.get("reasoning_effort"),
+    )
+    surface = _ledger_first_text(result.get("surface"), req_args.get("surface"))
+    goal = str(req_args.get("prompt") or "").strip()[:160] or None
+
+    raw_allowed = req_args.get("allowed_files")
+    if not raw_allowed:
+        raw_allowed = list(_mix_envelope_items(req_args.get("allowed_writes"))) + list(
+            _mix_envelope_items(req_args.get("allowed_creates"))
+        )
+    allowed_files = _mix_envelope_items(raw_allowed) or None
+
+    host = (
+        _caller_host_for_labour_mix()
+        or _ledger_first_text(os.environ.get("AGENT_BROKER_CALLER"), _MCP_CLIENT_NAME)
+    )
+    session_id = _ledger_first_text(
+        req_args.get("session_id"),
+        os.environ.get("AGENT_BROKER_SESSION_ID"),
+        routing_gate.resolve_current_session_identity().get("session_id"),
+    )
+    request_id = _ledger_first_text(result.get("request_id"), result.get("id"), result.get("panel_id"))
+    receipt = _ledger_first_text(result.get("receipt"))
+
+    lm = result.get("labour_mix") if isinstance(result.get("labour_mix"), Mapping) else {}
+    rm = result.get("review_mix") if isinstance(result.get("review_mix"), Mapping) else {}
+    if lm.get("slot_id"):
+        open_why: str | None = f"labour_mix slot={lm['slot_id']} rev={lm.get('revision', 0)}"
+    elif rm.get("slots"):
+        open_why = f"review_mix slots={','.join(str(s) for s in rm['slots'])} rev={rm.get('revision', 0)}"
+    else:
+        open_why = _ledger_first_text(mr.get("source"))
+    svn = result.get("same_vendor_native") if isinstance(result.get("same_vendor_native"), Mapping) else {}
+    if svn.get("used") and svn.get("why"):
+        open_why = f"{open_why}; {svn['why']}" if open_why else str(svn["why"])
+    elif svn.get("why_not"):
+        open_why = (
+            f"{open_why}; why_not native: {svn['why_not']}" if open_why else f"why_not native: {svn['why_not']}"
+        )
+
+    home = _ledger_home()
+    ticket = None
+    if not request_id and receipt:
+        ticket = run_ledger.find(receipt=receipt, home=home)
+    if not ticket:
+        ticket = run_ledger.open_run(
+            project=project,
+            lane=lane or "unknown",
+            task_kind=task_kind,
+            work_package_id=work_package_id,
+            model=model,
+            effort=effort,
+            surface=surface,
+            goal=goal,
+            allowed_files=allowed_files,
+            host=host,
+            session_id=session_id,
+            request_id=request_id,
+            receipt=receipt,
+            why=open_why,
+            home=home,
+        )
+    if not ticket:
+        return
+
+    status, close_why, fallback = _ledger_status(result)
+    if status is None:
+        return
+    if isinstance(fallback, dict) and not fallback.get("from"):
+        from_label = f"{lane}:{model}" if (lane and model) else (model or lane)
+        fallback = {**fallback, "from": from_label}
+    close_kw = _ledger_close_kwargs(result, status, close_why, fallback)
+    run_ledger.close_run(ticket, home=home, **close_kw)
+
+
+def _ledger_request_result(request_id: str | None, result: Any) -> None:
+    if not _run_ledger_enabled():
+        return
+    _maybe_sweep_run_ledger_orphans()
+    if not isinstance(result, Mapping) or result.get("found") is False:
+        return
+    rid = _ledger_first_text(request_id, result.get("request_id"), result.get("id"))
+    if not rid:
+        return
+    state_val = str(result.get("state") or "").strip().lower()
+    if state_val and not is_terminal_state(state_val):
+        return
+    status, why, fallback = _ledger_status(result)
+    if status is None:
+        return
+    home = _ledger_home()
+    ticket = run_ledger.find(request_id=rid, home=home)
+    if not ticket:
+        return
+    close_kw = _ledger_close_kwargs(result, status, why, fallback)
+    run_ledger.close_run(ticket, home=home, **close_kw)
+
+
+def _ledger_parse_json_obj(text: Any) -> dict[str, Any] | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+            raw = "\n".join(lines[1:-1]).strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _ledger_decision_why_not(
+    options: list[dict[str, str]],
+    verdict: str | None,
+    reasons: list[str],
+) -> str | None:
+    if len(options) < 2 or not verdict:
+        return None
+    opt_ids = [str(o.get("id") or "").strip() for o in options if str(o.get("id") or "").strip()]
+    if len(opt_ids) < 2:
+        return None
+    v_text = verdict.strip()
+
+    def _matches_opt(oid: str, text: str, *, strict_only: bool) -> bool:
+        if text.casefold() == oid.casefold():
+            return True
+        esc = re.escape(oid)
+        if re.search(rf"(?<![A-Za-z0-9_])option\s+{esc}(?![A-Za-z0-9_])", text, re.I):
+            return True
+        if len(oid) == 1:
+            if re.match(rf"^{esc}(?:$|[:.,;\-)\]]|\s+(?:$|[:.,;\-)\]]|[A-Z]))", text):
+                return True
+        elif re.match(rf"^{esc}(?:$|[\s:.,;\-)\]])", text, re.I):
+            return True
+        if strict_only:
+            return False
+        if len(oid) == 1:
+            return bool(re.search(rf"(?<![A-Za-z0-9_]){esc}(?=$|[\s:.,;\-)\]])(?!\s+[a-z])", text))
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])", text, re.I))
+
+    strict_hits = [oid for oid in opt_ids if _matches_opt(oid, v_text, strict_only=True)]
+    if len(strict_hits) == 1:
+        adopted = strict_hits[0]
+    else:
+        loose_hits = [oid for oid in opt_ids if _matches_opt(oid, v_text, strict_only=False)]
+        if len(loose_hits) == 1:
+            adopted = loose_hits[0]
+        else:
+            return None
+
+    others = [oid for oid in opt_ids if oid != adopted]
+    if not others:
+        return None
+    short_reason = reasons[0][:160] if reasons else f"{adopted} adopted"
+    return f"{', '.join(others)}: {short_reason}"[:300]
+
+
+def _ledger_consult_decision(args: Mapping[str, Any] | None, result: Any) -> None:
+    if not _run_ledger_enabled():
+        return
+    _maybe_sweep_run_ledger_orphans()
+    if not isinstance(result, Mapping):
+        return
+    overall_status = str(result.get("status") or "").strip().lower()
+    if overall_status in {"needs_owner_choice", "needs_native_consultation", "pending", ""}:
+        return
+    consultations = [c for c in (result.get("consultations") or []) if isinstance(c, Mapping)]
+    if any(str(c.get("status") or "").strip().lower() in {"pending", "queued", "running"} for c in consultations):
+        return
+
+    req_args = args if isinstance(args, Mapping) else {}
+    project = _ledger_project(req_args, result)
+    if not project:
+        return
+    home = _ledger_home()
+    brief = req_args.get("brief") if isinstance(req_args.get("brief"), Mapping) else {}
+    decision_text = str(brief.get("decision") or "").strip()
+    title = decision_text[:300] or None
+    goal = decision_text[:160] or None
+    work_package_id = _ledger_first_text(result.get("work_package_id"), req_args.get("work_package_id"))
+    complexity = _ledger_first_text(result.get("complexity"), req_args.get("complexity"))
+    default_effort = DECISION_COMPLEXITY_EFFORT.get((complexity or "").lower(), "") or None
+    host_info = result.get("host") if isinstance(result.get("host"), Mapping) else {}
+    host_vendor = _ledger_first_text(host_info.get("vendor"), _caller_host_for_labour_mix())
+    session_id = _ledger_first_text(
+        result.get("session_id"), result.get("decision_session_key"), req_args.get("session_id")
+    )
+    notices = [str(n).strip() for n in (result.get("handoff_notices") or []) if str(n or "").strip()]
+
+    for item in consultations:
+        rid = _ledger_first_text(item.get("request_id"))
+        if not rid:
+            continue
+        lane = _ledger_first_text(item.get("lane"), item.get("target"), "switchboard") or "switchboard"
+        c_model = _ledger_clean_model(item.get("resolved_model")) or _ledger_first_text(item.get("resolved_model"))
+        c_effort = _ledger_first_text(item.get("effective_effort"), item.get("requested_effort"), default_effort)
+        tid = run_ledger.find(request_id=rid, home=home)
+        if not tid:
+            tid = run_ledger.open_run(
+                project=project,
+                lane=lane,
+                task_kind="decision",
+                work_package_id=work_package_id,
+                model=c_model,
+                effort=c_effort,
+                goal=goal,
+                host=host_vendor,
+                session_id=session_id,
+                request_id=rid,
+                why=f"consult_decision {complexity or 'bounded'}",
+                home=home,
+            )
+        if not tid:
+            continue
+        c_status = str(item.get("status") or "").strip().lower()
+        if c_status == "completed":
+            t_status, t_why = "completed", None
+        elif c_status in {"skipped_unavailable", "skipped_quota", "unavailable"} or c_status.startswith("unavailable"):
+            t_status = "unavailable"
+            c_target = _ledger_first_text(item.get("target"))
+            c_res_model = _ledger_first_text(item.get("resolved_model"))
+            matched = None
+            if c_target and c_res_model:
+                needle = f"{c_target}:{c_res_model}".lower()
+                matched = next((n for n in notices if needle in n.lower()), None)
+            if not matched and c_res_model:
+                matched = next((n for n in notices if c_res_model.lower() in n.lower()), None)
+            t_why = matched or ("; ".join(notices) if notices else None) or _ledger_first_text(
+                item.get("response"), item.get("error"), c_status
+            )
+        elif c_status in {"blocked", "refused", "needs_model_selection"}:
+            t_status = "blocked"
+            t_why = _ledger_first_text(item.get("error"), item.get("response"), c_status)
+        elif c_status == "rejected":
+            t_status = "rejected"
+            t_why = _ledger_first_text(item.get("error"), item.get("response"), c_status)
+        else:
+            t_status = "failed"
+            t_why = _ledger_first_text(item.get("error"), item.get("response"), c_status or "failed")
+        obs_model = _ledger_clean_model(_ledger_first_text(item.get("actual_model"), item.get("resolved_model")))
+        c_summary = _ledger_first_text(item.get("advice"), item.get("response"))
+        c_error = _ledger_first_text(item.get("error"), item.get("response"))
+        run_ledger.close_run(
+            tid,
+            status=t_status,
+            why=t_why[:600] if t_why else None,
+            observed_model=obs_model,
+            observed_effort=_ledger_first_text(item.get("effective_effort")),
+            attestation=_ledger_first_text(item.get("attestation")),
+            summary=c_summary[:400] if (t_status == "completed" and c_summary) else None,
+            error=c_error[:600] if (t_status != "completed" and c_error) else None,
+            home=home,
+        )
+
+    if not work_package_id:
+        return
+
+    eval_items = [c for c in consultations if c.get("lane") == "switchboard_evaluator"]
+    eval_models: list[str] = []
+    eval_parts: list[str] = []
+    for ev in eval_items:
+        ev_m = _ledger_clean_model(_ledger_first_text(ev.get("actual_model"), ev.get("resolved_model"))) or _ledger_first_text(
+            ev.get("resolved_model")
+        )
+        if ev_m and ev_m not in eval_models:
+            eval_models.append(ev_m)
+        ev_resp = _ledger_first_text(ev.get("response"), ev.get("error"), ev.get("status")) or ""
+        ev_parsed = _ledger_parse_json_obj(ev_resp)
+        if ev_parsed and ev_parsed.get("verdict"):
+            ev_v = str(ev_parsed["verdict"]).strip()
+            ev_issues = [str(x).strip() for x in (ev_parsed.get("issues") or []) if str(x or "").strip()]
+            if ev_issues:
+                part = f"{ev_v}: {'; '.join(ev_issues)}"
+            elif ev_parsed.get("suggested_change"):
+                part = f"{ev_v}: {str(ev_parsed['suggested_change']).strip()}"
+            else:
+                part = ev_v
+        else:
+            part = ev_resp
+        if part:
+            eval_parts.append(f"[{ev_m}] {part}" if len(eval_items) > 1 and ev_m else part)
+    evaluator_model = ", ".join(eval_models) or None
+    evaluator_verdict = "; ".join(eval_parts)[:600] or None
+
+    final_items = [c for c in consultations if c.get("lane") != "switchboard_evaluator"]
+    completed_finals = [c for c in final_items if str(c.get("status") or "").strip().lower() == "completed"]
+    completed_cross = [c for c in completed_finals if c.get("lane") == "switchboard_cross_vendor"]
+    final_item = (
+        completed_cross[-1]
+        if completed_cross
+        else (completed_finals[-1] if completed_finals else (final_items[-1] if final_items else None))
+    )
+    final_model = (
+        _ledger_clean_model(_ledger_first_text(final_item.get("actual_model"), final_item.get("resolved_model")))
+        or _ledger_first_text(final_item.get("resolved_model"))
+        if final_item
+        else None
+    )
+    final_effort = (
+        _ledger_first_text(final_item.get("effective_effort"), final_item.get("requested_effort"), default_effort)
+        if final_item
+        else default_effort
+    )
+
+    advice_raw = str((final_item or {}).get("advice") or "").strip()
+    advice_obj = _ledger_parse_json_obj(advice_raw)
+    reasons_list: list[str] = []
+    risks_list: list[str] = []
+    if advice_obj is not None:
+        rec = _ledger_first_text(advice_obj.get("recommendation"), advice_obj.get("verdict"), advice_raw)
+        verdict = rec[:600] if rec else None
+        raw_reasons = advice_obj.get("reasons") or advice_obj.get("rationale")
+        if isinstance(raw_reasons, list):
+            reasons_list = [str(r).strip() for r in raw_reasons if str(r or "").strip()]
+        elif isinstance(raw_reasons, str) and raw_reasons.strip():
+            reasons_list = [raw_reasons.strip()]
+        raw_risks = advice_obj.get("risks")
+        if isinstance(raw_risks, list):
+            risks_list = [str(r).strip()[:300] for r in raw_risks if str(r or "").strip()]
+        elif isinstance(raw_risks, str) and raw_risks.strip():
+            risks_list = [raw_risks.strip()[:300]]
+    else:
+        fallback_v = advice_raw or _ledger_first_text((final_item or {}).get("error"), overall_status) or ""
+        verdict = fallback_v[:600] or None
+
+    rationale = "; ".join(reasons_list)[:800] or None
+    risks = risks_list or None
+
+    options = [
+        {"id": str(opt.get("id") or "").strip(), "summary": str(opt.get("summary") or "").strip()[:200]}
+        for opt in (brief.get("options") or [])
+        if isinstance(opt, Mapping) and str(opt.get("id") or "").strip()
+    ] or None
+    questions = [str(q).strip() for q in (brief.get("questions") or []) if str(q or "").strip()] or None
+    proposed_choice = str(brief.get("proposed_choice") or "").strip() or None
+    why_not = _ledger_decision_why_not(options or [], verdict, reasons_list)
+
+    run_ledger.record_decision(
+        project=project,
+        work_package_id=work_package_id,
+        complexity=complexity,
+        title=title,
+        proposed_choice=proposed_choice,
+        options=options,
+        questions=questions,
+        evaluator_model=evaluator_model,
+        evaluator_verdict=evaluator_verdict,
+        final_model=final_model,
+        verdict=verdict,
+        rationale=rationale,
+        risks=risks,
+        why_not=why_not,
+        effort=final_effort,
+        home=home,
+    )
+
+
 def route_agent_task(args: dict[str, Any]) -> dict[str, Any]:
     """Public router entry. Runs the token-economy guard on the raw prompt, then delegates
     to the routing impl and attaches a `prompt_notice` to actual deliveries."""
@@ -16100,34 +22787,40 @@ def route_agent_task(args: dict[str, Any]) -> dict[str, Any]:
                 result["prompt_notice"] = notice
     except Exception as exc:  # noqa: BLE001
         log(f"route_agent_task prompt guard failed: {exc}")
+    _safe_ledger_call(_ledger_route, args, result)
+    size_warnings = result.get("size_warnings") if isinstance(result, dict) else None
     if isinstance(result, dict) and result.get("status") not in (None, "needs_model_selection"):
         # WP-SB8B item 1: applies uniformly to every route_agent_task result,
         # including paths that never call consult() (queued codex/claude
         # inbox/app handoffs). A result consult() already fit within budget is
         # a fast no-op here (re-serializes under budget and returns as-is).
-        result = apply_response_envelope_budget(
+        result = _apply_ingress_capped_response_budget(
             result, args.get("max_response_chars"), args.get("project"), args.get("topic"), "route_agent_task"
         )
+    if size_warnings:
+        result["size_warnings"] = size_warnings
     return result
 
 
 def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
-    prompt = str(args.get("prompt") or "").strip()
+    effective_args = dict(args)
+    prompt = str(effective_args.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("prompt is required")
     # Validated up front so a bad complexity value always raises, even for a
     # non-frontier target where the ladder never actually applies.
-    route_complexity = _route_task_complexity(args.get("complexity"))
-    route_risk_flags = _route_task_risk_flags(args.get("risk_flags"))
-    project = args.get("project")
-    topic = args.get("topic")
+    route_complexity = _route_task_complexity(effective_args.get("complexity"))
+    route_risk_flags = _route_task_risk_flags(effective_args.get("risk_flags"))
+    project = effective_args.get("project")
+    topic = effective_args.get("topic")
+    work_package_id = str(effective_args.get("work_package_id") or "").strip() or None
     # Pass the RAW model into resolution. normalize_model_name applies the
     # Antigravity display-name aliases (opus -> "Claude Opus 4.6 (Thinking)"),
     # which would corrupt Claude/Codex CLI resolution if applied this early.
-    explicit_target_agent = args.get("target_agent") or args.get("agent")
+    explicit_target_agent = effective_args.get("target_agent") or effective_args.get("agent")
     target_agent_hint = explicit_target_agent
-    target_model = str(args.get("target_model") or args.get("model") or "")
-    new_chat = truthy(args.get("new_chat") or args.get("force_new_chat"))
+    target_model = str(effective_args.get("target_model") or effective_args.get("model") or "")
+    new_chat = truthy(effective_args.get("new_chat") or effective_args.get("force_new_chat"))
     # Conservative fallback: if no model was named in the structured args, look for an
     # explicit "ask/get Opus" style mention in the prompt so the topic default (e.g.
     # Sonnet) doesn't silently win. A detected mention is a one-off (remember_model
@@ -16153,7 +22846,7 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
     # Antigravity in-app panel. This is what fixes "claude extension in antigravity".
     routing_blob = normalize_lookup(
         " ".join(
-            str(args.get(k) or "")
+            str(effective_args.get(k) or "")
             for k in ("target_agent", "agent", "target_model", "model", "surface", "target_host", "host", "ide_host", "ide")
         )
     )
@@ -16163,9 +22856,336 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
         # The narrow per-field inference picked Antigravity-as-host; the full intent
         # names a real family hosted in that IDE. Correct it before model resolution.
         target_agent = default_target_agent_for_family(intent_family)
-    effort_hint = args.get("effort") or args.get("reasoning_effort")
-    model_policy = None
+    raw_caller_effort = (
+        str(effective_args.get("effort") or "").strip()
+        or str(effective_args.get("reasoning_effort") or "").strip()
+    ) or None
+    effort_hint = raw_caller_effort
+    caller_effort = _normalize_mix_effort_token(raw_caller_effort)
     requested_family = model_family_for(target_agent, target_model)
+    raw_task_kind = str(
+        effective_args.get("task_kind") or effective_args.get("request_type") or ""
+    ).strip().lower().replace("-", "_").replace(" ", "_")
+    normalized_task_kind = normalize_task_kind(effective_args.get("task_kind") or effective_args.get("request_type"))
+
+    settings = _effective_owner_settings()
+    caller_host = _caller_host_for_labour_mix()
+    labour_mix_meta: dict[str, Any] | None = None
+    record_neon_review = False
+    bypass_native_first = False
+    mix_slot_agent: str | None = None
+    mix_slot_effort: str | None = None
+    raw_slot_effort: str | None = None
+    same_vendor_meta: dict[str, Any] | None = None
+
+    if isinstance(settings, Mapping):
+        is_review_mix = (
+            caller_host in {"claude", "codex", "gemini"}
+            and requested_family == "antigravity"
+            and normalized_task_kind in {"review", "sanity_check"}
+            and (
+                _is_neon_model_request(target_model)
+                or _is_generic_antigravity_workhorse_request(target_model)
+            )
+            and not truthy(effective_args.get("owner_named_model"))
+        )
+        lm_cfg = settings.get("labour_mix") or {}
+        is_labour_mix = (
+            not is_review_mix
+            and bool(lm_cfg.get("enabled"))
+            and caller_host in {"claude", "codex", "gemini"}
+            and requested_family == "antigravity"
+            and _is_generic_antigravity_workhorse_request(target_model)
+            and (
+                normalized_task_kind in _LABOUR_MIX_TASK_KINDS
+                or raw_task_kind in _LABOUR_MIX_TASK_KINDS
+            )
+            and not truthy(effective_args.get("owner_named_model"))
+        )
+        if is_review_mix and _review_mix_mode(settings, caller_host) == "all":
+            return _route_review_panel(
+                effective_args,
+                settings=settings,
+                caller_host=caller_host,
+                prompt=prompt,
+                route_complexity=route_complexity,
+                route_risk_flags=route_risk_flags,
+                project=project,
+                topic=topic,
+                work_package_id=work_package_id,
+                new_chat=new_chat,
+            )
+        if is_review_mix or is_labour_mix:
+            if is_review_mix:
+                raw_slots = owner_settings.lane_slots(settings, "review", caller_host)
+                slots = [
+                    (
+                        {**dict(s), "role": "workhorse"}
+                        if not owner_settings.slot_role(dict(s))
+                        else dict(s)
+                    )
+                    for s in raw_slots
+                    if isinstance(s, Mapping)
+                ]
+                mix_host_key = f"{caller_host}:review"
+                mix_lane: str | None = "review"
+                eligible_roles = {"workhorse", "reader"}
+            else:
+                slots = owner_settings.lane_slots(settings, "labour", caller_host)
+                mix_host_key = caller_host
+                mix_lane = None
+                raw_mode = str(effective_args.get("mode") or "").strip().lower().replace("_", "-")
+                is_read_only_mode = (not raw_mode) or (raw_mode in {"plan", "read-only", "readonly", "default"})
+                if (
+                    normalized_task_kind in _LABOUR_MIX_READER_TASK_KINDS
+                    or raw_task_kind in _LABOUR_MIX_READER_TASK_KINDS
+                ) and is_read_only_mode:
+                    eligible_roles = {"reader", "workhorse"}
+                else:
+                    eligible_roles = {"workhorse"}
+            revision = int(settings.get("revision") or 0)
+            alloc_wp_id = work_package_id or str(uuid.uuid4())
+            session_key = _decision_session_key(effective_args, caller_host)
+            try:
+                assignment = labour_mix.assign(
+                    None,
+                    mix_host_key,
+                    slots,
+                    revision,
+                    alloc_wp_id,
+                    session_key,
+                    eligible_roles,
+                )
+            except ValueError:
+                labour_mix_meta = {"status": "no_eligible_slot"}
+            else:
+                slot_by_id = {
+                    str(s.get("id") or ""): s for s in slots if isinstance(s, Mapping)
+                }
+                chosen_slot = slot_by_id.get(str(assignment["slot_id"])) or {}
+                raw_slot_percent = chosen_slot.get("percent")
+                slot_percent: int | None = (
+                    int(raw_slot_percent) if raw_slot_percent is not None else None
+                )
+                labour_mix_meta = _labour_mix_metadata(
+                    caller_host,
+                    assignment,
+                    lane=mix_lane,
+                    slot_percent=slot_percent,
+                )
+                slot_agent = str(chosen_slot.get("agent") or assignment.get("agent") or "")
+                raw_slot_effort = _normalize_mix_effort_token(chosen_slot.get("effort"))
+                effective_slot_effort = (
+                    caller_effort if (is_labour_mix and caller_effort) else raw_slot_effort
+                )
+                if slot_agent == "native" and caller_host in _NATIVE_ROLE_MAP:
+                    slot_model = str(chosen_slot.get("model") or "").strip().lower()
+                    native_model = (
+                        slot_model
+                        if caller_host == "claude" and slot_model in {"opus", "fable"}
+                        else None
+                    )
+                    slot_effort = effective_slot_effort
+                    nat_result = _build_assigned_native_result(
+                        caller_host,
+                        assignment,
+                        alloc_wp_id,
+                        lane=mix_lane,
+                        native_model=native_model,
+                        native_effort=slot_effort,
+                        slot_percent=slot_percent,
+                    )
+                    _apply_labour_mix_effort_metadata(
+                        nat_result.get("labour_mix"),
+                        caller_effort=caller_effort,
+                        slot_effort=raw_slot_effort,
+                        effective_effort=slot_effort,
+                    )
+                    return nat_result
+                if slot_agent in {"codex", "claude"}:
+                    slot_model = str(chosen_slot.get("model") or "").strip()
+                    slot_effort = effective_slot_effort
+                    sv_decision = same_vendor_native.decide(
+                        caller_host=caller_host,
+                        slot_agent=slot_agent,
+                        slot_model=slot_model,
+                        slot_effort=slot_effort,
+                        task_kind=normalized_task_kind,
+                        mode=effective_args.get("mode"),
+                        has_writes=any(
+                            _mix_envelope_items(effective_args.get(k))
+                            for k in ("allowed_writes", "allowed_creates", "allowed_files")
+                        ),
+                    )
+                    if sv_decision.get("native"):
+                        sv_result = _build_assigned_native_result(
+                            caller_host,
+                            assignment,
+                            alloc_wp_id,
+                            lane=mix_lane,
+                            native_model=sv_decision["native_model"],
+                            native_effort=sv_decision["native_effort"],
+                            role_override=sv_decision["role"],
+                            native_role_override=sv_decision["native_role"],
+                            extra_note=str(sv_decision["why"]),
+                            slot_percent=slot_percent,
+                        )
+                        _apply_labour_mix_effort_metadata(
+                            sv_result.get("labour_mix"),
+                            caller_effort=caller_effort,
+                            slot_effort=raw_slot_effort,
+                            effective_effort=sv_decision["native_effort"],
+                        )
+                        sv_result["same_vendor_native"] = {"used": True, "why": sv_decision["why"]}
+                        return sv_result
+                    if sv_decision.get("why_not"):
+                        same_vendor_meta = {"used": False, "why_not": sv_decision["why_not"]}
+                    mix_slot_agent = slot_agent
+                    mix_slot_effort = slot_effort
+                    target_agent = slot_agent
+                    target_model = slot_model
+                    requested_label = slot_model
+                    detected_model = None
+                    effort_hint = slot_effort
+                    effective_args["target_agent"] = slot_agent
+                    effective_args.pop("agent", None)
+                    effective_args.pop("model_policy", None)
+                    effective_args.pop("semantic_lane", None)
+                    effective_args.pop("native_lane", None)
+                    effective_args["target_model"] = slot_model
+                    effective_args.pop("model", None)
+                    if slot_effort:
+                        effective_args["effort"] = slot_effort
+                        effective_args["user_requested_effort"] = True
+                    else:
+                        effective_args.pop("effort", None)
+                        effective_args.pop("user_requested_effort", None)
+                    effective_args.pop("reasoning_effort", None)
+                    effective_args["surface"] = "cli"
+                    effective_args.pop("target_host", None)
+                    effective_args.pop("ide_host", None)
+                    effective_args.pop("ide", None)
+                    effective_args.pop("use_inbox", None)
+                    effective_args.pop("inbox", None)
+                    bypass_native_first = True
+                    envelope = _render_mix_slot_envelope(effective_args)
+                    if envelope:
+                        prompt = f"{prompt}\n\n{_CLI_ENVELOPE_HEADER}\n{envelope}"
+                        effective_args["prompt"] = prompt
+                elif slot_agent == "antigravity":
+                    slot_model = str(chosen_slot.get("model") or "")
+                    desired_effort = effective_slot_effort
+                    mix_slot_agent = "antigravity"
+                    mix_slot_effort = desired_effort
+                    if is_review_mix and _is_neon_model_request(slot_model):
+                        neon_exp = ((settings.get("expensive_models") or {}).get("neon")) or {}
+                        neon_allowed = bool(neon_exp.get("allowed", True))
+                        neon_cap = neon_exp.get("weekly_cap")
+                        neon_capped = neon_cap is not None and labour_mix.weekly_usage(None, "neon") >= int(neon_cap)
+                        if (not neon_allowed) or neon_capped:
+                            slot_model = "hydrogen"
+                            labour_mix_meta["note"] = "neon capped by the owner dashboard; reviewed by hydrogen"
+                        else:
+                            record_neon_review = True
+                    slot_model, effective_effort, clamped_from = _clamp_antigravity_slot_model(
+                        slot_model, desired_effort
+                    )
+                    if clamped_from:
+                        labour_mix_meta["effort_clamped_from"] = clamped_from
+                    target_model = slot_model
+                    requested_label = slot_model
+                    detected_model = None
+                    effective_args["target_model"] = slot_model
+                    effective_args.pop("model", None)
+                    if effective_effort:
+                        effort_hint = str(effective_effort)
+                        effective_args["effort"] = effort_hint
+                    else:
+                        effort_hint = None
+                        effective_args.pop("effort", None)
+                    effective_args.pop("reasoning_effort", None)
+                requested_family = model_family_for(target_agent, target_model)
+                intent_family = model_family_for(
+                    normalize_lookup(
+                        " ".join(
+                            str(effective_args.get(k) or "")
+                            for k in ("target_agent", "agent", "target_model", "model", "surface", "target_host", "host", "ide_host", "ide")
+                        )
+                    )
+                )
+
+    result = _route_agent_task_dispatch(
+        effective_args,
+        prompt=prompt,
+        route_complexity=route_complexity,
+        route_risk_flags=route_risk_flags,
+        project=project,
+        topic=topic,
+        work_package_id=work_package_id,
+        target_agent=target_agent,
+        target_model=target_model,
+        effort_hint=effort_hint,
+        requested_family=requested_family,
+        intent_family=intent_family,
+        new_chat=new_chat,
+        detected_model=detected_model,
+        requested_label=requested_label,
+        bypass_native_first=bypass_native_first,
+        mix_slot_agent=mix_slot_agent,
+        mix_slot_effort=mix_slot_effort,
+        labour_mix_meta=labour_mix_meta,
+    )
+    if isinstance(result, dict):
+        if record_neon_review and result.get("status") not in (
+            None, "needs_model_selection", "error", "failed", "skipped_unavailable", "skipped_quota"
+        ):
+            labour_mix.record_expensive_call(None, "neon")
+        if labour_mix_meta is not None:
+            if "slot_id" in labour_mix_meta:
+                mr = result.get("model_resolution")
+                if isinstance(mr, Mapping):
+                    effective_eff = mr.get("effort")
+                    if not effective_eff and mix_slot_agent == "antigravity":
+                        effective_eff = _antigravity_effective_effort(
+                            mr.get("target_model") or target_model, effort_hint
+                        )
+                else:
+                    effective_eff = effort_hint
+                _apply_labour_mix_effort_metadata(
+                    labour_mix_meta,
+                    caller_effort=caller_effort,
+                    slot_effort=raw_slot_effort,
+                    effective_effort=effective_eff,
+                )
+            result["labour_mix"] = labour_mix_meta
+        if same_vendor_meta is not None:
+            result["same_vendor_native"] = same_vendor_meta
+    return result
+
+
+def _route_agent_task_dispatch(
+    args: dict[str, Any],
+    *,
+    prompt: str,
+    route_complexity: str | None,
+    route_risk_flags: list[str],
+    project: Any,
+    topic: Any,
+    work_package_id: str | None,
+    target_agent: str,
+    target_model: str,
+    effort_hint: Any,
+    requested_family: str,
+    intent_family: str,
+    new_chat: bool,
+    detected_model: str | None,
+    requested_label: str,
+    bypass_native_first: bool = False,
+    mix_slot_agent: str | None = None,
+    mix_slot_effort: str | None = None,
+    labour_mix_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    model_policy = None
     if requested_family == "codex":
         target_model, effort_hint, model_policy = apply_codex_model_policy(
             args, prompt, normalize_task_kind(args.get("task_kind") or args.get("request_type")), target_model, effort_hint
@@ -16174,21 +23194,24 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
         target_model, effort_hint, model_policy = apply_claude_model_policy(
             args, target_model, effort_hint
         )
-    model_resolution = resolve_model_request(
-        {
-            "project": project,
-            "topic": topic,
-            "target_agent": target_agent,
-            "target_model": target_model,
-            "effort": effort_hint,
-            "reasoning_effort": None,
-            # A model only mentioned in the prompt is a one-off; don't overwrite the
-            # stored topic default with it. Explicit picks are also one-offs by default
-            # now (remember_model defaults False) so bare "codex"/"claude" later means
-            # "flagship", not "whatever was last routed".
-            "remember_model": False if detected_model else args.get("remember_model", False),
-        }
-    )
+    resolve_args: dict[str, Any] = {
+        "project": project,
+        "topic": topic,
+        "target_agent": target_agent,
+        "target_model": target_model,
+        "effort": effort_hint,
+        "reasoning_effort": None,
+        # A model only mentioned in the prompt is a one-off; don't overwrite the
+        # stored topic default with it. Explicit picks are also one-offs by default
+        # now (remember_model defaults False) so bare "codex"/"claude" later means
+        # "flagship", not "whatever was last routed".
+        "remember_model": False if detected_model else args.get("remember_model", False),
+    }
+    if model_policy:
+        resolve_args["model_policy"] = model_policy
+    if args.get("user_requested_effort"):
+        resolve_args["user_requested_effort"] = True
+    model_resolution = resolve_model_request(resolve_args)
     if model_resolution.get("status") == "needs_model_selection":
         return model_resolution
     resolved_effort = model_resolution.get("effort")
@@ -16221,7 +23244,7 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
         normalize_codex_mode(args.get("mode"), normalize_task_kind(args.get("task_kind") or args.get("request_type")))
         if family == "codex" else None
     )
-    if family in {"codex", "claude"}:
+    if family in {"codex", "claude"} and not bypass_native_first:
         # route_agent_task calls the queue/CLI implementations directly, so it
         # must enforce the same native-first boundary as consult_* and queue_*.
         enforce_native_first_broker_fallback(args, family)
@@ -16263,6 +23286,31 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
             model_resolution["notices"].append(fallback_notice)
     else:
         retry_latch_key = None
+    if mix_slot_agent == "codex" and family == "codex":
+        clamped_effort, _ = _clamp_codex_slot_effort(
+            target_model, resolved_effort, _codex_catalog_for_clamping()
+        )
+        if clamped_effort != resolved_effort:
+            resolved_effort = clamped_effort
+            model_resolution["effort"] = clamped_effort
+        if (
+            labour_mix_meta is not None
+            and mix_slot_effort
+            and resolved_effort
+            and str(resolved_effort).strip().lower() != mix_slot_effort.lower()
+        ):
+            labour_mix_meta["effort_clamped_from"] = mix_slot_effort
+    elif mix_slot_agent == "antigravity" and family == "antigravity":
+        if (
+            labour_mix_meta is not None
+            and mix_slot_effort
+            and "effort_clamped_from" not in labour_mix_meta
+        ):
+            eff_after = str(
+                resolved_effort or _antigravity_effective_effort(target_model, resolved_effort) or ""
+            ).strip().lower()
+            if eff_after and eff_after != mix_slot_effort.lower():
+                labour_mix_meta["effort_clamped_from"] = mix_slot_effort
     surface_note: str | None = None
     ide_host = resolve_ide_host(args, target_agent)
     cfg = load_config()
@@ -16281,7 +23329,7 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
         elif surface == "cli":
             target_agent = "claude_code"
         else:  # auto: prefer headless CLI, degrade to in-app if the CLI is absent
-            if find_executable(cfg, "claude_path", ["claude", "claude.cmd", "claude.ps1"]):
+            if discover_claude_cli(cfg):
                 target_agent = "claude_code"
             elif surface_available("claude", "extension"):
                 target_agent = "claude_ext"
@@ -16421,6 +23469,7 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
             model_resolution.get("effort"),
             mode=codex_mode,
             outbound_reviewed=args.get("outbound_reviewed"),
+            work_package_id=work_package_id,
         )
         queued["route"] = "codex_inbox"
         queued["surface"] = surface
@@ -16446,6 +23495,7 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
             autorun=False,
             mode=codex_mode,
             outbound_reviewed=args.get("outbound_reviewed"),
+            work_package_id=work_package_id,
         )
         project_info = resolve_project(project)
         handoff = write_app_handoff_file("codex", project_info, queued["id"], wrapped_prompt, topic, target_model)
@@ -16473,7 +23523,9 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
             token_budget,
             new_chat,
             strict_model=strict_model,
+            effort=resolved_effort,
             mode=args.get("mode") or "plan",
+            work_package_id=work_package_id,
         )
         queued["route"] = "claude_inbox"
         queued["surface"] = surface
@@ -16519,57 +23571,69 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
         queued["model_resolution"] = model_resolution
         return queued
     if target_agent == "codex_cli":
-        result = consult(
-            "codex",
-            {
-                "project": project,
-                "topic": topic,
-                "prompt": prompt,
-                "mode": codex_mode,
-                "async": args.get("async"),
-                "task_kind": task_kind,
-                "token_budget": token_budget,
-                "target_model": target_model,
-                "effort": resolved_effort,
-                # The route already resolved the effort (explicit arg or the WP-SB2
-                # ladder); without this flag consult()'s serious-task policy would
-                # force it back up to max.
-                "user_requested_effort": bool(resolved_effort),
-                "outbound_reviewed": truthy(args.get("outbound_reviewed")),
-                "max_response_chars": args.get("max_response_chars"),
-                "timeout_seconds": args.get("timeout_seconds"),
-            },
-        )
+        ws_root = _existing_workspace_root(args.get("workspace_root"))
+        codex_project = project if (project is not None and str(project).strip()) else ws_root
+        codex_consult_args: dict[str, Any] = {
+            "project": codex_project,
+            "topic": topic,
+            "prompt": _with_cli_envelope(prompt, args),
+            "mode": codex_mode,
+            "async": args.get("async"),
+            "task_kind": task_kind,
+            "token_budget": token_budget,
+            "target_model": target_model,
+            "effort": resolved_effort,
+            "work_package_id": work_package_id,
+            # The route already resolved the effort (explicit arg or the WP-SB2
+            # ladder); without this flag consult()'s serious-task policy would
+            # force it back up to max.
+            "user_requested_effort": bool(resolved_effort),
+            "outbound_reviewed": truthy(args.get("outbound_reviewed")),
+            "max_response_chars": args.get("max_response_chars"),
+            "timeout_seconds": args.get("timeout_seconds"),
+        }
+        if ws_root is not None:
+            codex_consult_args["workspace_root"] = ws_root
+        if bypass_native_first:
+            codex_consult_args["_mix_internal_token"] = _MIX_INTERNAL_TOKEN
+        result = consult("codex", codex_consult_args)
         _apply_retry_latch_outcome(retry_latch_key, result)
         result["route"] = "codex_cli"
         result["surface"] = surface
+        if work_package_id:
+            result["work_package_id"] = work_package_id
         if surface_note:
             result["surface_note"] = surface_note
         result["model_resolution"] = model_resolution
         return result
     if target_agent == "claude_code":
-        result = consult(
-            "claude",
-            {
-                "project": project,
-                "topic": topic,
-                "prompt": prompt,
-                "mode": args.get("mode") or "plan",
-                "task_kind": task_kind,
-                "token_budget": token_budget,
-                "target_model": target_model,
-                "effort": resolved_effort,
-                "outbound_reviewed": truthy(args.get("outbound_reviewed")),
-                "max_response_chars": args.get("max_response_chars"),
-                "timeout_seconds": args.get("timeout_seconds"),
-                "new_chat": new_chat,
-                "async": args.get("async") or args.get("async_handoff") or args.get("use_inbox") or args.get("queue"),
-                "force_sync": args.get("force_sync") or args.get("sync") or args.get("direct") or args.get("use_cli"),
-            },
-        )
+        claude_consult_args: dict[str, Any] = {
+            "project": project,
+            "topic": topic,
+            "prompt": _with_cli_envelope(prompt, args),
+            "mode": args.get("mode") or "plan",
+            "task_kind": task_kind,
+            "token_budget": token_budget,
+            "target_model": target_model,
+            "effort": resolved_effort,
+            "work_package_id": work_package_id,
+            "outbound_reviewed": truthy(args.get("outbound_reviewed")),
+            "max_response_chars": args.get("max_response_chars"),
+            "timeout_seconds": args.get("timeout_seconds"),
+            "new_chat": new_chat,
+            "async": args.get("async") or args.get("async_handoff") or args.get("use_inbox") or args.get("queue"),
+            "force_sync": args.get("force_sync") or args.get("sync") or args.get("direct") or args.get("use_cli"),
+        }
+        if bypass_native_first:
+            claude_consult_args["_mix_internal_token"] = _MIX_INTERNAL_TOKEN
+        if args.get("_no_inline_wait_token") is _NO_INLINE_WAIT_TOKEN:
+            claude_consult_args["_no_inline_wait_token"] = _NO_INLINE_WAIT_TOKEN
+        result = consult("claude", claude_consult_args)
         _apply_retry_latch_outcome(retry_latch_key, result)
         result["route"] = "claude_inbox" if result.get("async") else "claude_code"
         result["surface"] = "extension" if result.get("async") else surface
+        if work_package_id:
+            result["work_package_id"] = work_package_id
         if surface_note:
             result["surface_note"] = surface_note
         result["model_resolution"] = model_resolution
@@ -16600,6 +23664,12 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
                 "research_questions": args.get("research_questions"),
                 "stage_repo": truthy(args.get("stage_repo")),
             }
+        size_warnings: list[str] = []
+        normalized_mode = normalize_lookup(antigravity_mode)
+        if task_kind == "research" and normalized_mode not in _FLASH_IMPLEMENTATION_MODES | _FLASH_DANGER_MODES:
+            flash_args["research_questions"] = _bounded_research_questions(
+                flash_args["research_questions"], size_warnings
+            )
         flash_async, flash_async_reason = flash_async_decision(args, antigravity_mode)
         if flash_async:
             result = queue_flash_request(flash_args)
@@ -16611,6 +23681,8 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
         if surface_note:
             result["surface_note"] = surface_note
         result["model_resolution"] = model_resolution
+        if size_warnings:
+            result["size_warnings"] = size_warnings
         return result
     if target_agent == "gemini_cli":
         result = consult(
@@ -16634,6 +23706,202 @@ def _route_agent_task_impl(args: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"unknown target_agent: {target_agent}")
 
 
+def _merge_project_map_property_schema(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve two JSON Schema property definitions to the most permissive compatible schema."""
+    if dict(existing) == dict(incoming):
+        return copy.deepcopy(dict(existing))
+
+    left = copy.deepcopy(dict(existing))
+    right = copy.deepcopy(dict(incoming))
+
+    def _type_list(schema: Mapping[str, Any]) -> list[str]:
+        raw_type = schema.get("type")
+        if isinstance(raw_type, str):
+            return [raw_type]
+        if isinstance(raw_type, list):
+            return [t for t in raw_type if isinstance(t, str)]
+        return []
+
+    def _merge_descriptions(a: Mapping[str, Any], b: Mapping[str, Any]) -> str | None:
+        desc_a = str(a.get("description") or "").strip()
+        desc_b = str(b.get("description") or "").strip()
+        if desc_a and desc_b:
+            if desc_a == desc_b or desc_b in desc_a:
+                return desc_a
+            if desc_a in desc_b:
+                return desc_b
+            return f"{desc_a}; {desc_b}"
+        return desc_a or desc_b or None
+
+    left_types = _type_list(left)
+    right_types = _type_list(right)
+    merged_desc = _merge_descriptions(left, right)
+
+    # Unconstrained property schema (neither type nor anyOf) is already maximally permissive.
+    if (not left_types and "anyOf" not in left) or (not right_types and "anyOf" not in right):
+        merged: dict[str, Any] = {}
+        if merged_desc:
+            merged["description"] = merged_desc
+        return merged
+
+    left_set = set(left_types)
+    right_set = set(right_types)
+    numeric_types = {"integer", "number"}
+    same_family = (
+        bool(left_set)
+        and bool(right_set)
+        and (left_set == right_set or (left_set <= numeric_types and right_set <= numeric_types))
+    )
+
+    if not same_family or "anyOf" in left or "anyOf" in right:
+        branches: list[dict[str, Any]] = []
+        for branch in (left, right):
+            if (
+                "anyOf" in branch
+                and isinstance(branch["anyOf"], list)
+                and set(branch.keys()) <= {"anyOf", "description"}
+            ):
+                branches.extend(copy.deepcopy(branch["anyOf"]))
+            else:
+                branches.append(branch)
+        deduped: list[dict[str, Any]] = []
+        for branch in branches:
+            if branch not in deduped:
+                deduped.append(branch)
+        if all(set(b.keys()) <= {"type", "description"} and _type_list(b) for b in deduped):
+            combined_types: list[str] = []
+            for branch in deduped:
+                for t in _type_list(branch):
+                    if t not in combined_types:
+                        combined_types.append(t)
+            if "number" in combined_types and "integer" in combined_types:
+                combined_types = [t for t in combined_types if t != "integer"]
+            merged = {"type": combined_types[0] if len(combined_types) == 1 else combined_types}
+            if merged_desc:
+                merged["description"] = merged_desc
+            return merged
+        merged = {"anyOf": deduped}
+        if merged_desc:
+            merged["description"] = merged_desc
+        return merged
+
+    merged_types = list(dict.fromkeys([*left_types, *right_types]))
+    if "number" in merged_types and "integer" in merged_types:
+        merged_types = [t for t in merged_types if t != "integer"]
+
+    merged = copy.deepcopy(left)
+    merged["type"] = merged_types[0] if len(merged_types) == 1 else merged_types
+
+    for low_key in ("minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties"):
+        if low_key in left and low_key in right:
+            merged[low_key] = min(left[low_key], right[low_key])
+        else:
+            merged.pop(low_key, None)
+
+    for high_key in ("maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties"):
+        if high_key in left and high_key in right:
+            merged[high_key] = max(left[high_key], right[high_key])
+        else:
+            merged.pop(high_key, None)
+
+    if "enum" in left and "enum" in right and isinstance(left["enum"], list) and isinstance(right["enum"], list):
+        union_enum: list[Any] = []
+        for item in [*left["enum"], *right["enum"]]:
+            if item not in union_enum:
+                union_enum.append(item)
+        merged["enum"] = union_enum
+    else:
+        merged.pop("enum", None)
+
+    if "const" in left and "const" in right:
+        if left["const"] != right["const"]:
+            merged.pop("const", None)
+            merged["enum"] = [left["const"], right["const"]]
+    else:
+        merged.pop("const", None)
+
+    for exact_key in ("pattern", "format", "uniqueItems", "multipleOf", "default"):
+        if left.get(exact_key) != right.get(exact_key):
+            merged.pop(exact_key, None)
+
+    if "items" in left and "items" in right and isinstance(left["items"], dict) and isinstance(right["items"], dict):
+        merged["items"] = _merge_project_map_property_schema(left["items"], right["items"])
+    else:
+        merged.pop("items", None)
+
+    if (
+        "properties" in left
+        and "properties" in right
+        and isinstance(left["properties"], dict)
+        and isinstance(right["properties"], dict)
+    ):
+        merged_props: dict[str, Any] = {
+            pname: copy.deepcopy(pval) for pname, pval in left["properties"].items()
+        }
+        for pname, pval in right["properties"].items():
+            if pname in merged_props and isinstance(merged_props[pname], dict) and isinstance(pval, dict):
+                merged_props[pname] = _merge_project_map_property_schema(merged_props[pname], pval)
+            else:
+                merged_props[pname] = copy.deepcopy(pval)
+        merged["properties"] = merged_props
+    else:
+        merged.pop("properties", None)
+
+    if (
+        "required" in left
+        and "required" in right
+        and isinstance(left["required"], list)
+        and isinstance(right["required"], list)
+    ):
+        req = [r for r in left["required"] if r in right["required"]]
+        if req:
+            merged["required"] = req
+        else:
+            merged.pop("required", None)
+    else:
+        merged.pop("required", None)
+
+    if "additionalProperties" in left or "additionalProperties" in right:
+        if left.get("additionalProperties", True) is False and right.get("additionalProperties", True) is False:
+            merged["additionalProperties"] = False
+        else:
+            merged.pop("additionalProperties", None)
+
+    if merged_desc:
+        merged["description"] = merged_desc
+    else:
+        merged.pop("description", None)
+
+    return merged
+
+
+def _build_project_map_input_schema(
+    ops_schema: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the flattened project_map MCP inputSchema directly from project_map.OPS_SCHEMA."""
+    schema_map = project_map.OPS_SCHEMA if ops_schema is None else ops_schema
+    properties: dict[str, Any] = {
+        "op": {"type": "string", "enum": list(schema_map)},
+    }
+    for operation in schema_map.values():
+        op_props = (operation.get("parameters") or {}).get("properties") or {}
+        for name, parameter in op_props.items():
+            if name == "op":
+                continue
+            if name in properties:
+                properties[name] = _merge_project_map_property_schema(properties[name], parameter)
+            else:
+                properties[name] = copy.deepcopy(dict(parameter))
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": ["op"],
+    }
+
+
 TOOLS = [
     {
         "name": "register_project",
@@ -16649,7 +23917,7 @@ TOOLS = [
     },
     {
         "name": "consult_decision",
-        "description": "Coordinate one bounded flagship decision brief. Pipeline: the brain drafts brief.proposed_choice, the newest live Gemini Neon (High for bounded, Xhigh for architecture/critical) serves as the advisory decision evaluator (never the final verdict), then Astra and Fable give the final verdict (a Codex host below Astra runs Astra as its native subagent and returns native_consultation). Fable joins by default (high, critical xhigh, answer under 250 words, gets the evaluator review) and include_fable=false skips it for one call. Astra effort scales high/xhigh/max. Flash is never used as a decision substitute.",
+        "description": "Coordinate one bounded flagship decision brief. Pipeline: the brain drafts brief.proposed_choice, the newest live Gemini Neon Xhigh for bounded decisions and the newest live Gemini Carbon High for architecture/critical decisions serves as the advisory decision evaluator (never the final verdict), then Astra and Fable give the final verdict (a Codex host below Astra runs Astra as its native subagent and returns native_consultation). Fable joins by default (high, critical xhigh, answer under 250 words, gets the evaluator review) and include_fable=false skips it for one call. Astra effort scales high/xhigh/max. Flash is never used as a decision substitute.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -16698,33 +23966,33 @@ TOOLS = [
                 "brief": {
                     "type": "object",
                     "properties": {
-                        "decision": {"type": "string", "maxLength": 2000},
-                        "constraints": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 500}},
+                        "decision": {"type": "string", "maxLength": 3000},
+                        "constraints": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 750}},
                         "options": {
                             "type": "array", "maxItems": 4,
                             "items": {
                                 "type": "object",
-                                "properties": {"id": {"type": "string", "maxLength": 80}, "summary": {"type": "string", "maxLength": 1000}},
+                                "properties": {"id": {"type": "string", "maxLength": 80}, "summary": {"type": "string", "maxLength": 1500}},
                                 "required": ["id", "summary"],
                                 "additionalProperties": False,
                             },
                         },
-                        "proposed_choice": {"type": "string", "maxLength": 500},
-                        "questions": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 500}},
+                        "proposed_choice": {"type": "string", "maxLength": 750},
+                        "questions": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 750}},
                         "evidence": {
                             "type": "array", "maxItems": 8,
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "ref": {"type": "string", "maxLength": 500},
-                                    "claim": {"type": "string", "maxLength": 500},
-                                    "excerpt": {"type": "string", "maxLength": 1200},
+                                    "ref": {"type": "string", "maxLength": 750},
+                                    "claim": {"type": "string", "maxLength": 750},
+                                    "excerpt": {"type": "string", "maxLength": 1800},
                                 },
                                 "required": ["ref", "claim"],
                                 "additionalProperties": False,
                             },
                         },
-                        "uncertainties": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 500}},
+                        "uncertainties": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 750}},
                     },
                     "required": ["decision"],
                     "additionalProperties": False,
@@ -16756,7 +24024,7 @@ TOOLS = [
                 },
                 "include_fable": {
                     "type": "boolean",
-                    "description": "Fable joins by default (high, critical xhigh, answer under 250 words, gets the evaluator review); pass false to skip it for one call.",
+                    "description": "Fable joins by default (high, critical xhigh, answer under 250 words, gets the evaluator review); pass false to skip it for one call. In 'ask' mode, omitting include_fable returns status='needs_owner_choice' before any model call.",
                 },
             },
             "required": ["work_package_id", "host", "complexity", "brief"],
@@ -16858,7 +24126,7 @@ TOOLS = [
                 "workspace_root": {"type": "string", "description": "Root used to resolve manifest paths and lay out the disposable copy. Never walked. Defaults to the project root."},
                 "acceptance_criteria": {"type": "array", "maxItems": 12, "items": {"type": "string"}, "description": "Required for implementation. Deterministic pass/fail criteria for this package only."},
                 "forbidden_actions": {"type": "array", "maxItems": 12, "items": {"type": "string"}, "description": "Additional package-specific prohibitions; global no-production/no-next-package rules always apply."},
-                "research_questions": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Required when task_kind=research. Exact bounded questions, preserved in order; vague research without them is rejected."},
+                "research_questions": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True, "items": {"type": "string", "minLength": 1, "maxLength": 750}, "description": "Required when task_kind=research. Exact bounded questions, preserved in order; vague research without them is rejected. The target is 500 characters per item; up to 750 is accepted with a size warning."},
                 "stage_repo": {"type": "boolean", "description": "Stage a read-only copy of the whole package root so the worker can import sibling modules and run the repo's tests; writes stay limited to allowed files."},
             },
             "required": ["prompt"],
@@ -16982,7 +24250,7 @@ TOOLS = [
                     "type": "integer",
                     "minimum": 15,
                     "maximum": 10800,
-                    "description": "Per-call cap. Sync calls are bounded to the 240 s window; an async Flash package is bounded to [240, 10800] seconds (default 3600, env AGENT_BROKER_FLASH_ASYNC_TIMEOUT_SECONDS).",
+                    "description": "Per-call cap. Sync calls are bounded to the 240 s window; an async Flash package is bounded to [1800, 10800] seconds (default 3600, env AGENT_BROKER_FLASH_ASYNC_TIMEOUT_SECONDS).",
                 },
                 "force_sync": {
                     "type": "boolean",
@@ -17023,7 +24291,7 @@ TOOLS = [
                 "workspace_root": {"type": "string", "description": "Root used to resolve manifest paths and lay out the disposable copy. Never walked. Defaults to the project root."},
                 "acceptance_criteria": {"type": "array", "maxItems": 12, "items": {"type": "string"}, "description": "For Flash implementation, required deterministic criteria for this package."},
                 "forbidden_actions": {"type": "array", "maxItems": 12, "items": {"type": "string"}, "description": "Additional prohibitions; global Flash safety rules cannot be removed."},
-                "research_questions": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Required when task_kind=research. Exact bounded questions, preserved in order; vague research without them is rejected."},
+                "research_questions": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True, "items": {"type": "string", "minLength": 1, "maxLength": 750}, "description": "Required when task_kind=research. Exact bounded questions, preserved in order; vague research without them is rejected. The target is 500 characters per item; up to 750 is accepted with a size warning."},
                 "stage_repo": {"type": "boolean", "description": "Stage a read-only copy of the whole package root so the worker can import sibling modules and run the repo's tests; writes stay limited to allowed files."},
                 "model_policy": {"type": "string", "description": "Explicit cost policy for Codex or Claude. 'cheap_read' selects the live Codex reader (Luna)/low or Haiku (no effort); 'balanced'/'efficient'/'lower_effort' selects the live Codex workhorse (Sol)/medium or Sonnet/medium. Omit for a frontier target: it follows the complexity ladder (bounded/architecture/critical -> high/xhigh/max, default xhigh; a risk flag raises it to max)."},
                 "complexity": {"type": "string", "enum": ["bounded", "architecture", "critical"], "description": "For a direct codex/claude frontier target with no explicit effort/model_policy: sets the progressive effort ladder (high/xhigh/max). Omit for the xhigh default."},
@@ -17036,6 +24304,7 @@ TOOLS = [
                 "outbound_reviewed": {"type": "boolean", "description": "For a Codex target, explicit operator opt-in that lets a payload the outbound screen classified needs_owner_review proceed. Never overrides a block verdict."},
                 "prompt_budget": {"type": "string", "enum": ["standard", "extended"], "description": "For a direct codex/claude frontier target: cheap default 'standard' (14,000 provider-prompt bytes) or opt-in 'extended' (42,000 bytes); extended requires budget_reason."},
                 "budget_reason": {"type": "string", "maxLength": 200, "description": "Required and nonempty when prompt_budget='extended'; ignored otherwise."},
+                "owner_named_model": {"type": "boolean", "description": "true only when the owner named the model in chat"},
                 "prompt": {"type": "string"},
             },
             "required": ["prompt"],
@@ -17437,6 +24706,7 @@ TOOLS = [
             "properties": {
                 "request_id": {"type": "string"},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 180, "description": "Long-poll up to this many seconds (bounded to the MCP window) for the answer before returning. 0/omitted = return immediately."},
+                "max_response_chars": {"type": "integer", "minimum": 800, "maximum": 200000},
             },
             "required": ["request_id"],
         },
@@ -17677,12 +24947,42 @@ TOOLS = [
             "required": ["op"],
         },
     },
+    {
+        "name": "project_map",
+        "description": (
+            "Record and query project history (intake, brief, search, why), "
+            "relate issues through shared anchors, import configured history, "
+            "or export the offline viewer."
+        ),
+        "inputSchema": _build_project_map_input_schema(),
+    },
+    {
+        "name": "owner_rules",
+        "description": "Propose a pending owner rule, list rules by host and project, or show a rule's history. Owner approval is local CLI only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["propose", "list", "show"]},
+                "rule_id": {"type": "string", "description": "Rule id for show."},
+                "text": {"type": "string", "description": "Exact wording to propose."},
+                "host": {"type": "string", "enum": list(owner_rules.HOSTS)},
+                "project": {"type": "string", "description": "Use global or a registered project id."},
+                "category": {"type": "string", "enum": list(owner_rules.CATEGORIES)},
+                "evidence": {"type": "string", "description": "Evidence for the proposal."},
+                "status": {"type": "string", "enum": list(owner_rules.STATES), "default": "active"},
+            },
+            "required": ["op"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
 CLAUDE_LITE_TOOL_NAMES = {
     "code_graph",
     "project_brief",
+    "project_map",
+    "owner_rules",
     "consult_decision",
     "consult_codex",
     "consult_antigravity",
@@ -17785,6 +25085,7 @@ COMPACT_TOOL_DESCRIPTIONS = {
     "store_shared_context": "Store large context locally and return a compact ref.",
     "compact_topic": "Compact topic state and return a retrievable ref.",
     "project_brief": "Cross-host project brief: canonical name, start here, owner decisions, verified do-not-repeat lessons, what worked, recent activity. add records a PENDING lesson (give evidence); review verifies/disputes/supersedes after you checked the evidence; only verified lessons reach new sessions.",
+    "project_map": "Record and query project history (intake, brief, search, why), relate issues through shared anchors, import configured history, or export the offline viewer.",
 }
 
 
@@ -17831,7 +25132,11 @@ def tools_for_current_client() -> list[dict[str, Any]]:
     else:
         names = None
         compact = False
-    return [_copy_tool(tool, compact) for tool in TOOLS if names is None or tool.get("name") in names]
+    child = os.environ.get("AGENT_BROKER_CHILD") == "1"
+    return [
+        _copy_tool(tool, compact) for tool in TOOLS
+        if (names is None or tool["name"] in names) and (not child or tool["name"] != "owner_rules")
+    ]
 
 
 _SERVER_BUILD_ID: str | None = None
@@ -19375,6 +26680,26 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 supersedes=args.get("supersedes"),
             )
         )
+    if name == "project_map":
+        if not isinstance(args, dict):
+            return text_content({"ok": False, "error": "arguments must be an object", "code": "bad_args"})
+        params = args.copy()
+        op = params.pop("op", "")
+        params.setdefault("max_chars", project_map.DEFAULT_MAX_CHARS)
+        try:
+            unregistered = project_map.resolve_read_project(op, params)
+            if unregistered is not None:
+                return text_content(unregistered)
+            return text_content(project_map.dispatch(op, **params))
+        except Exception as exc:
+            return text_content({"ok": False, "error": str(exc), "code": "io_error"})
+    if name == "owner_rules":
+        if os.environ.get("AGENT_BROKER_CHILD") == "1":
+            return text_content({"ok": False, "error": "Owner rules are unavailable to delegated children"})
+        try:
+            return text_content(owner_rules.mcp_dispatch(BROKER_DIR, args))
+        except (ValueError, OSError) as exc:
+            return text_content({"ok": False, "error": str(exc)})
     if name == "project_brief":
         return text_content(
             project_brief(
@@ -19515,6 +26840,7 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             args.get("autorun"),
             args.get("mode"),
             outbound_reviewed=args.get("outbound_reviewed"),
+            max_response_chars=args.get("max_response_chars"),
         )
         if isinstance(_codex_queue_result, dict):
             _codex_queue_result["prompt_budget"] = _codex_prompt_budget
@@ -19564,7 +26890,13 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "request_status":
         return text_content(request_status(str(args.get("request_id") or ""), args.get("wait_seconds")))
     if name == "request_result":
-        return text_content(request_result(str(args.get("request_id") or ""), args.get("wait_seconds")))
+        return text_content(
+            request_result(
+                str(args.get("request_id") or ""),
+                args.get("wait_seconds"),
+                args.get("max_response_chars"),
+            )
+        )
     if name == "get_request_ledger":
         return text_content(get_request_ledger(args.get("project"), args.get("topic")))
     if name == "request_context_snapshot":
@@ -19733,7 +27065,7 @@ def _cli_probe(config: dict[str, Any], family: str) -> dict[str, Any]:
     if family == "codex":
         path = discover_codex(config)
     elif family == "claude":
-        path = find_executable(config, "claude_path", ["claude", "claude.cmd", "claude.ps1"])
+        path = discover_claude_cli(config)
     elif family == "gemini":
         path = find_executable(config, "gemini_path", ["gemini", "gemini.cmd"])
     elif family == "antigravity":

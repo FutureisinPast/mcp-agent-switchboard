@@ -25,8 +25,8 @@ if str(REPO_ROOT) not in sys.path:
 
 import agent_broker_mcp as broker  # noqa: E402
 
-EVALUATOR = "gemini-4-neon-high"
-EVALUATOR_HEAVY = "gemini-4-neon-xhigh"
+EVALUATOR = "gemini-4-neon-xhigh"
+EVALUATOR_HEAVY = "gemini-4-carbon-high"
 REVIEW = {
     "verdict": "modify",
     "issues": ["Rollback path is unstated."],
@@ -229,7 +229,7 @@ import pytest as _pytest
 
 
 @_pytest.fixture(autouse=True)
-def _pin_live_neon_catalog(monkeypatch):
-    """Keep these tests independent of the live agy catalog: with no live Neon found,
+def _pin_live_gemini_catalog(monkeypatch):
+    """Keep these tests independent of the live agy catalog: with no live Gemini found,
     the evaluator falls back to the default constants these tests assert."""
-    monkeypatch.setattr(broker, "_newest_live_neon", lambda level: None)
+    monkeypatch.setattr(broker, "_newest_live_gemini", lambda family, level: None)

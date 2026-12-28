@@ -1,6 +1,7 @@
 """Tests for Codex collaboration delegation, flash_skip parsing, and native relief."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -16,35 +17,105 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import project_map_events  # noqa: E402
+import project_resolver  # noqa: E402
 import routing_gate  # noqa: E402
+
+
+def _reset_routing_gate_caches() -> None:
+    project_resolver.clear_cache()
+    with project_map_events._WRITERS_LOCK:
+        project_map_events._WRITERS_CACHE.clear()
 
 
 @pytest.fixture(autouse=True)
 def _enforce_native_flash_skip(monkeypatch):
     """conftest turns the check off for older tests; this file tests the default."""
+    _reset_routing_gate_caches()
     monkeypatch.setenv("AGENT_BROKER_NATIVE_FLASH_SKIP", "enforce")
+    monkeypatch.setenv("AGENT_BROKER_GATE_MODE", "enforce")
+    monkeypatch.setenv("AGENT_BROKER_OVERRIDE_CAP", "enforce")
+    monkeypatch.setenv("AGENT_BROKER_CHILD", "")
+    monkeypatch.setenv("AGENT_BROKER_AUDIT_MODE", "on-demand")
+    monkeypatch.setenv("AGENT_BROKER_PROJECT_CONTEXT", "0")
+    monkeypatch.setenv("AGENT_BROKER_PROJECT_NOTE_REMINDER", "0")
+    for leaked_key in (
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "AGENT_BROKER_SESSION_ID",
+        "AGENT_BROKER_DIRECT_LABOUR_LIMIT",
+        "AGENT_BROKER_STATE_LOCK_TIMEOUT",
+    ):
+        monkeypatch.delenv(leaked_key, raising=False)
+    try:
+        yield
+    finally:
+        _reset_routing_gate_caches()
 
 
 class TestNativeFlashSkip(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
-        self.state_dir = Path(self.tmp.name) / "routing-gate"
-        self.evidence_dir = Path(self.tmp.name) / "context-evidence"
-        self.db_path = Path(self.tmp.name) / "state.sqlite"
-        self.state_patch = mock.patch.object(routing_gate, "STATE_DIR", self.state_dir)
-        self.evidence_patch = mock.patch.object(routing_gate, "EVIDENCE_DIR", self.evidence_dir)
-        self.db_patch = mock.patch.object(routing_gate, "DB_PATH", self.db_path)
-        # Clear AGENT_BROKER_CHILD so test harness exercises brain-level PreToolUse / PostToolUse
-        self.child_patch = mock.patch.dict(os.environ, {"AGENT_BROKER_CHILD": ""})
-        self.state_patch.start()
-        self.evidence_patch.start()
-        self.db_patch.start()
-        self.child_patch.start()
-        self.addCleanup(self.state_patch.stop)
-        self.addCleanup(self.evidence_patch.stop)
-        self.addCleanup(self.db_patch.stop)
-        self.addCleanup(self.child_patch.stop)
+        root = Path(self.tmp.name)
+        self.broker_home = root / "broker-home"
+        self.user_home = root / "user-home"
+        self.broker_home.mkdir(parents=True, exist_ok=True)
+        self.user_home.mkdir(parents=True, exist_ok=True)
+        self.state_dir = root / "routing-gate"
+        self.evidence_dir = root / "context-evidence"
+        self.db_path = root / "state.sqlite"
+        self.now = 1_700_000_000.0
+
+        _reset_routing_gate_caches()
+        self.addCleanup(_reset_routing_gate_caches)
+
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        for attr, value in (
+            ("BROKER_HOME", self.broker_home),
+            ("STATE_DIR", self.state_dir),
+            ("EVIDENCE_DIR", self.evidence_dir),
+            ("DB_PATH", self.db_path),
+            ("DIRECT_LABOUR_LIMIT", routing_gate.DIRECT_LABOUR_LIMIT_DEFAULT),
+            ("STATE_LOCK_TIMEOUT_SECONDS", max(float(routing_gate.STATE_LOCK_TIMEOUT_SECONDS), 20.0)),
+            ("CONTEXT_INGRESS_MAX_CHARS", 8_000),
+            ("CONTEXT_EVIDENCE_MAX_CHARS", 5_000_000),
+        ):
+            self.stack.enter_context(mock.patch.object(routing_gate, attr, value))
+        self.stack.enter_context(mock.patch.object(Path, "home", return_value=self.user_home))
+        self.stack.enter_context(mock.patch("time.time", side_effect=lambda: self.now))
+        # Clear AGENT_BROKER_CHILD and pin gate env vars so both pytest and unittest runs are hermetic.
+        self.stack.enter_context(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.user_home),
+                    "USERPROFILE": str(self.user_home),
+                    "AGENT_BROKER_HOME": str(self.broker_home),
+                    "AGENT_BROKER_CHILD": "",
+                    routing_gate.NATIVE_FLASH_SKIP_ENV: "enforce",
+                    routing_gate.GATE_MODE_ENV: "enforce",
+                    routing_gate.OVERRIDE_CAP_ENV: "enforce",
+                    routing_gate.AUDIT_MODE_ENV: "on-demand",
+                    "AGENT_BROKER_PROJECT_CONTEXT": "0",
+                    "AGENT_BROKER_PROJECT_NOTE_REMINDER": "0",
+                    "AGENT_BROKER_STATE_LOCK_TIMEOUT": "20",
+                },
+                clear=False,
+            )
+        )
+        for leaked_key in (
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "AGENT_BROKER_SESSION_ID",
+            "AGENT_BROKER_DIRECT_LABOUR_LIMIT",
+        ):
+            os.environ.pop(leaked_key, None)
+
+    @staticmethod
+    def _unique_session_id(prefix: str) -> str:
+        return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
     @staticmethod
     def pre_payload(
@@ -87,7 +158,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         return payload
 
     def test_codex_collaboration_spawn_worker_no_flash_skip_denied(self):
-        session_id = "s-deny-1"
+        session_id = self._unique_session_id("s-deny-1")
         payload = self.pre_payload(
             session_id,
             "call-spawn-1",
@@ -104,7 +175,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertFalse(state.get("pending_native_relief", False))
 
     def test_codex_collaboration_spawn_worker_valid_unshared_state_allowed_and_relieves(self):
-        session_id = "s-allow-unshared"
+        session_id = self._unique_session_id("s-allow-unshared")
         # Consume some labour calls first
         for i in range(2):
             routing_gate.pre_tool_use(
@@ -142,7 +213,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertEqual(state_after.get("labour_relief_sequence"), 1)
 
     def test_flash_failed_unknown_vs_recorded_receipt(self):
-        session_id = "s-flash-failed"
+        session_id = self._unique_session_id("s-flash-failed")
         unknown_payload = self.pre_payload(
             session_id,
             "call-spawn-failed-unk",
@@ -410,7 +481,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         )
 
     def test_host_tools_rejects_standard_tools(self):
-        session_id = "s-host-tools"
+        session_id = self._unique_session_id("s-host-tools")
         for standard in [
             "bash", "shell", "powershell", "read", "grep", "glob",
             "edit", "write", "apply_patch", "exec", "execute", "view_image", "search"
@@ -449,7 +520,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertEqual(state.get("flash_skip_counts", {}).get("host-tools"), 1)
 
     def test_followup_task_requires_own_flash_skip(self):
-        session_id = "s-followup"
+        session_id = self._unique_session_id("s-followup")
         # Followup task with no flash_skip is denied
         payload_denied = self.pre_payload(
             session_id,
@@ -488,7 +559,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertEqual(state.get("flash_skip_counts", {}).get("atomic-oversize"), 1)
 
     def test_spawn_with_no_text_field_fails_open_and_grants_no_relief(self):
-        session_id = "s-no-text"
+        session_id = self._unique_session_id("s-no-text")
         for i in range(2):
             routing_gate.pre_tool_use(
                 self.pre_payload(session_id, f"r-{i}", "Read", {"path": f"src/{i}.py"})
@@ -522,7 +593,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertEqual(state_after.get("direct_labour_since_relief"), 2)
 
     def test_send_message_untouched(self):
-        session_id = "s-send-msg"
+        session_id = self._unique_session_id("s-send-msg")
         payload = self.pre_payload(
             session_id,
             "call-send-1",
@@ -539,7 +610,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertIsNone(cat)
 
     def test_warn_mode_allows_and_logs(self):
-        session_id = "s-warn-mode"
+        session_id = self._unique_session_id("s-warn-mode")
         with mock.patch.dict(os.environ, {"AGENT_BROKER_NATIVE_FLASH_SKIP": "warn"}):
             payload = self.pre_payload(
                 session_id,
@@ -560,7 +631,7 @@ class TestNativeFlashSkip(unittest.TestCase):
             self.assertEqual(len(warn_recs), 1)
 
     def test_off_mode_restores_old_behaviour(self):
-        session_id = "s-off-mode"
+        session_id = self._unique_session_id("s-off-mode")
         for i in range(2):
             routing_gate.pre_tool_use(
                 self.pre_payload(session_id, f"r-{i}", "Read", {"path": f"src/{i}.py"})
@@ -587,7 +658,7 @@ class TestNativeFlashSkip(unittest.TestCase):
             self.assertEqual(state.get("direct_labour_since_relief"), 0)
 
     def test_default_and_flagship_spawn_consult_decision_check(self):
-        session_id = "s-consult"
+        session_id = self._unique_session_id("s-consult")
         # No recent consult -> denied
         payload_default = self.pre_payload(
             session_id,
@@ -643,7 +714,7 @@ class TestNativeFlashSkip(unittest.TestCase):
         self.assertEqual(res_claude, {})
 
     def test_subagent_stop_attests_model_from_transcript(self):
-        session_id = "s-transcript"
+        session_id = self._unique_session_id("s-transcript")
         transcript_file = Path(self.tmp.name) / "transcript.jsonl"
         transcript_lines = [
             json.dumps({"step": 1, "model": "gpt-6-sol"}),
