@@ -14,6 +14,7 @@ Modern AI coding workflows are fragmented. You might use **Codex** or **Claude C
 
 ## Fast Version
 
+- **Set everything on one page** - the [settings dashboard](#settings-dashboard) decides which model does the work, who reviews it and who makes the final call.
 - **Ask one assistant to use another** - from Codex, ask the Claude frontier to audit; from Claude, ask the Codex frontier to reason; send bounded implementation, search, and preparation work to Gemini Hydrogen/Antigravity.
 - **Consult flagships without dumping context** - Codex/Claude hosts use their native same-vendor flagship child agent, then `consult_decision` adds only the bounded cross-vendor leg needed for the task; Gemini uses the broker for both.
 - **See across chats** - pull a *compact snapshot* of what another agent's session knows; **Codex and Claude Code are read on demand from disk**, no copy-paste.
@@ -40,7 +41,7 @@ Everything user-facing — the `agent-switchboard.exe` binary, the command, and 
 Two supported install paths — pick one:
 
 - **Self-contained `agent-switchboard.exe`** (no Python needed). One file from the [Releases](../../releases) page does everything: installs the MCP server into every assistant, installs the bridge extension (the VSIX is **embedded**), and runs the MCP server itself (`agent-switchboard.exe serve`). Has a built-in uninstall.
-- **Python 3.10+** (run from source). The broker is one dependency-free Python file; agents launch it as `python agent_broker_mcp.py`.
+- **Python 3.10+** (run from source); agents launch the broker as `python agent_broker_mcp.py`. Python 3.10 needs `pip install tomli`, and `setup export/import/push` needs `pip install cryptography`.
 
 Other notes:
 - Windows 10/11 for the installer, bridge auto-select, and shortcut patching (the broker itself is cross-platform; the installer/CDP layer is Windows-first today).
@@ -67,10 +68,71 @@ Other notes:
 3. **Open Antigravity / VS Code again** so the `Agent Switchboard Bridge` extension activates.
 4. **Try it.** In any registered assistant: *"Use Agent Switchboard to ask Claude Opus to audit this function."*
 5. **Check what actually works on your machine:** run `agent-switchboard.exe doctor` (or `python agent_broker_mcp.py bridge doctor`). It's read-only and tells you, per assistant, whether a CLI/extension is present, which delivery route you'll get, and whether a headless debate can run — see [Diagnostics: `doctor`](#diagnostics-doctor).
-6. **Open a configured Project Atlas.** Pick its **&lt;Display&gt; Project** shortcut in the **Agent Switchboard** Start Menu folder, or run `agent-switchboard.exe atlas open <project-id>`. Run Install / repair after adding or renaming an Atlas in the local registry. See [Project Atlas](#project-atlas).
-7. **Transfer your setup between machines (optional).** Use `agent-switchboard.exe setup export --out <file>`, `setup import <file>`, or `setup push --repo <dir> --confirm-push` for encrypted portable backups.
+6. **Choose your models.** Click **Switchboard** at the bottom left of the editor and pick **Settings dashboard**. See [Settings dashboard](#settings-dashboard).
+7. **Open a configured Project Atlas.** Pick its **&lt;Display&gt; Project** shortcut in the **Agent Switchboard** Start Menu folder, or run `agent-switchboard.exe atlas open <project-id>`. Run Install / repair after adding or renaming an Atlas in the local registry. See [Project Atlas](#project-atlas).
+8. **Transfer your setup between machines (optional).** Use `agent-switchboard.exe setup export --out <file>`, `setup import <file>`, or `setup push --repo <dir> --confirm-push` for encrypted portable backups.
 
 **Uninstall / rollback (both paths):** run `agent-switchboard.exe uninstall` (or `python setup.py uninstall`), or pick **Uninstall** from the menu. It reverses MCP registration in all four hosts, **removes the bridge extension**, and removes the installed broker exe and installer-owned Atlas shortcuts. Add `--remove-data` to also delete `~/.agent-broker`. The broker uses whatever subscriptions your assistants are already logged into.
+
+---
+
+## Settings dashboard
+
+One local page where you choose which model does the work, who reviews it and who makes the final call.
+
+### Open it
+
+![The Switchboard button at the bottom left of the editor, the menu it opens, and the Switchboard side bar](assets/guide/open-from-editor.png)
+
+1. Click **Switchboard** at the bottom left of VS Code or Antigravity.
+2. Pick **Settings dashboard**. The page opens in your browser.
+
+Other ways to open it:
+
+- **Side bar:** click the Switchboard icon, then **Settings dashboard**.
+- **Command palette** (`Ctrl+Shift+P`): **Switchboard: Open settings dashboard**.
+- **Terminal:** `agent-switchboard.exe dashboard`
+- **From source:** `python agent_broker_entry.py dashboard`. To make the editor button work too, set `agentBrokerBridge.brokerPath` in the editor settings to the full path of `agent_broker_entry.py`.
+
+The page is reachable only from your own computer, through a private link that changes each time. Its server stops by itself about 3 minutes after you close the page; in a terminal, `Ctrl+C` also stops it.
+
+> Needs version 1.0.109 or newer (`agent-switchboard.exe --version`). If the Releases page still has an older one, run it from source.
+
+### Who does the work
+
+![Labour split card with sample numbers](assets/guide/settings-labour.png)
+
+Claude, Codex and Antigravity each have their own card: it applies when you chat in that app.
+
+1. **Use this split** turns the split on or off. When it is off, jobs go to the default workhorse, the newest Gemini Hydrogen.
+2. **Model** that gets the jobs. "Newest" follows new versions by itself.
+3. **Effort** the model works at. Only levels it supports are listed.
+4. **Share** of the jobs it gets. "Last 7d" shows how many it really got.
+5. **Total** must be 100% before you can save.
+6. **Add slot** adds another model.
+
+### Who reviews it
+
+![Review card with sample numbers](assets/guide/settings-review.png)
+
+7. **Split the work** shares the reviews out by percentage. **Ask all** sends every review to each model listed, up to three.
+
+### Who decides
+
+![Decisions card with sample numbers](assets/guide/settings-decisions.png)
+
+Bounded (small), Architecture and Critical decisions each have their own card.
+
+8. **Evaluator** checks the proposal first. Automatic uses Gemini Neon for Bounded and Gemini Carbon for Architecture and Critical.
+9. **Final verdict** makes the call.
+10. **Fable** can join as an extra adviser: **Ask me each time** (you are asked before each decision), **On request** (only when you ask for it) or **Never**.
+
+### Limits and saving
+
+![Weekly limits and the Save settings button](assets/guide/settings-limits.png)
+
+11. **Weekly cap** limits how many reviews and decision checks each of the two expensive Gemini models takes per week. Blank means no limit, 0 blocks it, and so does unticking **Allowed**.
+12. **Save settings** applies your changes from the next job on.
 
 ---
 
@@ -100,7 +162,7 @@ Other notes:
 
 ## How It Works
 
-The broker is a dependency-free Python MCP server. Each assistant talks to it over stdio JSON-RPC; the broker keeps shared state in one local SQLite file (WAL mode, so multiple hosts can poll it concurrently) and routes work to the right place.
+The broker is a Python MCP server that runs without extra packages on Python 3.11+. Each assistant talks to it over stdio JSON-RPC; the broker keeps shared state in one local SQLite file (WAL mode, so multiple hosts can poll it concurrently) and routes work to the right place.
 
 **Routing priority:**
 
@@ -217,7 +279,38 @@ Tool output defaults to 4,000 characters. Set `max_chars` to change the limit.
 
 ## Project Atlas
 
-Add an optional `atlas` block to a project in the machine-local `projects.json` registry. It defines the display name, workstreams, areas, and history sources. The Switchboard profile covers the broker's own repository, handoffs, failure register, and broker records. Refresh pins each source revision and advances its cursor after the import is saved.
+A Project Atlas is a local page that shows a project's areas, work, decisions and failed attempts as a map.
+
+![Project Atlas with a made-up example project](assets/guide/project-atlas.png)
+
+1. Add the project to the machine-local registry, `~/.agent-broker/code-graph/projects.json`, with an `atlas` block. The smallest entry that works:
+
+   ```json
+   {
+     "example-app": {
+       "root": "C:/work/example-app",
+       "out_dir": "C:/work/example-app-graph",
+       "atlas": {
+         "schema_version": 1,
+         "display_name": "Example App",
+         "workstreams": [],
+         "sources": []
+       }
+     }
+   }
+   ```
+
+   `root` is the project folder and `out_dir` is where its code map goes. The `atlas` block sets the display name, workstreams, areas and history sources. With empty lists the page has no history. To show Git commits, fill them like this:
+
+   ```json
+   "workstreams": [{"id": "app", "label": "App", "areas": []}],
+   "sources": [{"id": "repo", "kind": "git", "ref": "example-app", "workstream": "app", "allowlist": []}]
+   ```
+
+2. Build it: `agent-switchboard.exe atlas refresh example-app`
+3. Open it: Switchboard side bar > **Atlases** > **Example App**, or the **Switchboard** button at the bottom left, or `agent-switchboard.exe atlas open example-app`.
+
+The Switchboard profile covers the broker's own repository, handoffs, failure register, and broker records. Refresh pins each source revision and advances its cursor after the import is saved.
 
 - `agent-switchboard.exe atlas open <project-id>` refreshes and opens the project's stable local page. If refresh cannot finish and a previous page is available, it opens that page with a notice.
 - `agent-switchboard.exe atlas refresh <project-id>` refreshes the same page and prints its URL.
@@ -812,7 +905,7 @@ Add an optional `atlas` block to a project in the machine-local `projects.json` 
 
 ## Advanced: Run from Source
 
-The broker is a single dependency-free Python file (Python 3.10+):
+The broker runs from source on Python 3.10+ (3.10 needs `pip install tomli`):
 
 ```bash
 python agent_broker_mcp.py            # start the MCP stdio server
@@ -827,7 +920,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-release.ps1
 # -> dist/agent-switchboard.exe   (embeds the VSIX; dual-mode install + `serve`)
 ```
 
-Needs Node.js (for `vsce`) and Python (PyInstaller is installed automatically if missing). Upload `dist/agent-switchboard.exe` to the GitHub Release.
+Needs Node.js (for `vsce`) and Python (PyInstaller is installed automatically if missing). Run `pip install cryptography tiktoken` (plus `tomli` on Python 3.10) first, so the exe includes them. Upload `dist/agent-switchboard.exe` to the GitHub Release.
 
 Register it with an MCP client by pointing the client's MCP config at:
 
