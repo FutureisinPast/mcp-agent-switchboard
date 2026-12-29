@@ -96,7 +96,7 @@ Other ways to open it:
 
 The page is reachable only from your own computer, through a private link that changes each time. Its server stops by itself about 3 minutes after you close the page; in a terminal, `Ctrl+C` also stops it.
 
-> Needs version 1.0.109 or newer (`agent-switchboard.exe --version`). If the Releases page still has an older one, run it from source.
+> Needs version 1.0.109 or newer: get it from the [Releases](../../releases) page. `agent-switchboard.exe --version` shows yours.
 
 ### Who does the work
 
